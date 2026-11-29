@@ -183,14 +183,14 @@ def test_no_venue_keeps_independent_services_and_explicit_partial_result(monkeyp
                   "venue_constraints": {"max_budget": 1}}, ["venue", "catering", "provider", "documents", "budget"])
     _, writer, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", lambda messages, **kwargs: choose(messages))
-    assert run.delegate(writer, "Email", "documents")["requires"] == "catering"
     assert run.delegate(decision, "Salle", "venue")["status"] == "no_match"
     assert run.delegate(decision, "Traiteur provisoire", "catering")["status"] == "success"
     assert run.delegate(decision, "Technique provisoire", "provider")["status"] == "success"
-    assert run.delegate(writer, "Email", "documents")["status"] == "blocked"
-    assert run.complete() and not run.successful() and not run.can_repair()
+    assert run.delegate(writer, "Email", "documents")["status"] == "waiting"
+    assert run.event_data["workflow"]["pending_input"]["kind"] == "plan_approval"
+    assert run.complete() and not run.can_repair()
     assert "future salle à confirmer" in run.summary("")
-    assert "aucune salle sélectionnée" in run.summary("")
+    assert run.get_writer_context()["venue"] is None
 
 
 def test_explicit_cocktail_full_meal_is_not_silently_relaxed():

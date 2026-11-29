@@ -122,7 +122,6 @@ def test_namur_to_dinant_recenters_services_weather_and_documents(monkeypatch):
         return SimpleNamespace(content=json.dumps(selected), tool_calls=None)
 
     monkeypatch.setattr(agent_module, "chat", choose)
-    assert run.delegate(decision, "Traiteur", "catering")["requires"] == "venue"
     assert run.delegate(decision, "Salle", "venue")["status"] == "success"
     assert run.selected_row("venue")["lieux"]["commune"] == "Dinant"
     assert run.event_data["requirements"]["city"] == "Namur"

@@ -234,7 +234,7 @@ def test_guest_change_rechecks_capacity_and_cost_preserving_independent_decision
     assert run.event_data["results"]["catering"] == before["results"]["catering"]
     assert run.costs()["known"]["catering_ttc"] > old_cost
     if not venue_kept:
-        assert run.event_data["tasks"]["venue"]["status"] == "invalidated"
+        assert run.event_data["tasks"]["venue"]["status"] == "pending"
         assert any(item["result"] == before["results"]["venue"] for item in run.event_data["workflow"]["decision_archive"])
     agent_module.chat.assert_not_called()
 
@@ -243,7 +243,7 @@ def test_budget_change_calls_budgetary_then_invalidates_only_over_limit_offers(m
     run = prepared_event(monkeypatch)
     before = copy.deepcopy(run.event_data)
     assert run.revise_event(requirements={"budget_total": 4000})["status"] == "updated"
-    assert run.event_data["tasks"]["budget"]["status"] == "invalidated"
+    assert "budget" not in run.event_data["tasks"]  # Le Supervisor décide ensuite de demander la répartition.
     budget, _, _, _ = create_all_agents()
     chat = Mock(return_value=message(json.dumps({"venue": .3, "catering": .5, "provider": .2})))
     monkeypatch.setattr(agent_module, "chat", chat)
@@ -253,7 +253,7 @@ def test_budget_change_calls_budgetary_then_invalidates_only_over_limit_offers(m
     assert run.event_data["results"]["providers"] == before["results"]["providers"]
     assert run.event_data["results"]["planning"] == before["results"]["planning"]
     assert run.event_data["results"]["catering"] is None
-    assert run.event_data["tasks"]["catering"]["status"] == "invalidated"
+    assert run.event_data["tasks"]["catering"]["status"] == "pending"
     assert run.costs()["allocations"] == {"venue": 1200, "catering": 2000, "provider": 800}
 
 
@@ -272,7 +272,7 @@ def test_venue_replacement_recenters_provider_and_keeps_date(monkeypatch):
     assert result["status"] == "success"
     assert run.event_data["results"]["venue"]["id"] == "salle_001"
     assert run.event_data["results"]["planning"] == PLANNING
-    assert run.event_data["results"]["providers"] == [] and run.event_data["tasks"]["provider"]["status"] == "invalidated"
+    assert run.event_data["results"]["providers"] == [] and run.event_data["tasks"]["provider"]["status"] == "pending"
     assert run.delegate(decision, "Prestataire autorisé par la nouvelle salle", "provider")["status"] == "success"
     assert run.event_data["results"]["providers"][0]["id"] != "005"
     assert any(item["result"] == old_provider for item in run.event_data["workflow"]["decision_archive"])
@@ -318,7 +318,7 @@ def test_new_schedule_invalidates_venue_with_earlier_music_deadline(monkeypatch)
     monkeypatch.setattr(agent_module, "chat", Mock(return_value=message(json.dumps(
         {"start": "2026-12-26T20:00", "end": "2026-12-27T04:00"}))))
     assert run.delegate(planning, "Fin à quatre heures", "planning")["status"] == "success"
-    assert run.event_data["results"]["venue"] is None and run.event_data["tasks"]["venue"]["status"] == "invalidated"
+    assert run.event_data["results"]["venue"] is None and run.event_data["tasks"]["venue"]["status"] == "pending"
 
 
 @pytest.mark.parametrize("change", [{"guests": -1}, {"budget_total": -10}, {"date": "hier"}, {"unknown": True}])

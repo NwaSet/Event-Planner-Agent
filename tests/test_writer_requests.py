@@ -123,11 +123,11 @@ def test_invitation_and_missing_provider_require_correct_prerequisite(organized,
     monkeypatch.setattr(agent_module, "chat", Mock(return_value=response(call("writer_agent", instruction="Rédiger l'email."))))
     supervisor.run("Génère un email au prestataire pour les équipements.", event_data=organized, interactive=True)
     state = supervisor.event_data
-    assert state["workflow"]["pending_input"]["kind"] == "clarification"
-    assert "Aucun destinataire" in state["workflow"]["pending_input"]["content"]
+    assert state["workflow"]["pending_input"]["kind"] == "plan_approval"
+    assert state["results"]["providers"] == []  # Destinataire générique, sans coordonnées inventées.
     assert supervisor.counters["delegations"] == 0 and agent_module.chat.call_count == 1
 
-    supervisor.run("Aux invités", event_data=state, interactive=True)
+    supervisor.run("Génère un email aux invités", event_data=organized, interactive=True)
     state = supervisor.event_data
     assert state["tasks"]["documents"]["document"]["recipient"] == "guests"
     assert state["workflow"]["pending_input"]["kind"] == "plan_approval"

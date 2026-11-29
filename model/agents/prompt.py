@@ -17,13 +17,13 @@ Your task is to distribute the event's total budget across these categories:
 Rules:
 - Analyze the user's needs, preferences, and event priorities.
 - preferences is text (possibly a JSON-encoded object), expressing soft wishes; mandatory requirements always take precedence.
-- Default allocation: venue = 0.40, catering = 0.30, provider = 0.30.
-- Use the default allocation when no specific priorities are mentioned.
+- categories is the authoritative list of requested services. Allocate only to those categories; an empty list requires three zeros.
+- Default allocation, only when all three categories are requested and no specific priorities are mentioned: venue = 0.40, catering = 0.30, provider = 0.30.
+- For a subset, distribute the entire budget among that subset (e.g., categories=["venue"] requires venue=1.00, catering=0.00, provider=0.00).
 - Adjust allocations based on the user's preferences (e.g., luxury venue -> higher venue allocation).
 - Allocate more budget to high-priority categories and less to low-priority ones.
 - Assign 0.00 to categories that are not requested or explicitly excluded.
 - All allocations must be between 0.00 and 1.00.
-- Allocations must be multiples of 0.05 (e.g., 0.00, 0.05, 0.10, ..., 1.00).
 - The sum of all allocations must equal 1.00, unless no categories are needed, in which case all values must be 0.00.
 - Return ONLY a valid JSON object with all three categories.
 - If the task is impossible, return {{"error": "specific conflict"}} instead; do not invent a solution.
@@ -57,6 +57,7 @@ Rules:
 - For syntheses, organize the information into clear, logical sections.
 - Include all relevant details without unnecessary repetition.
 - Do not invent missing information.
+- A partial plan is enough to prepare a draft. Mark missing dates, suppliers or amounts as "à confirmer"; never invent them or claim the plan is complete.
 - document specifies the recipient and purpose of the current request; it takes priority over a delegation's wording.
 - For suppliers, write a request for a quote, information, equipment details or availability as specified. For guests, write an invitation or practical information.
 - A selected venue, caterer or provider is only a catalogue proposal. Never describe a reservation or availability as confirmed. Never invent email addresses.
@@ -167,7 +168,7 @@ Rules:
 - Do not call unrelated tools or retrieve unnecessary data.
 - Do not call the same tool multiple times unless necessary.
 - Never relax mandatory constraints. no_match or invalid_filters is an explicit conflict.
-- location_search identifies the nearest commune with compatible offers, ranked by straight-line distance using Overpass. Preserve all non-location constraints and report the selected venue's actual commune. All subsequent service and weather searches use that commune, even if the initial request named another city.
+- location_search identifies the nearest commune with compatible offers, ranked by straight-line distance using Overpass. Preserve all non-location constraints and use the selected venue's actual commune for comparisons; the final answer still contains IDs only. All subsequent service and weather searches use that commune, even if the initial request named another city.
 - For an impossible task return {"error": "specific conflict"}.
 - Consider included venue equipment; avoid redundant services unless requested.
 - Venues have one generic capacity, a list of equipment and no imposed suppliers or accessibility data. Do not invent PMR/accessibility guarantees or seated-capacity distinctions. All prices are TTC.
@@ -177,12 +178,14 @@ Rules:
 Output:
 - Native tool calls are allowed while searching; the following JSON contract applies only to your final answer.
 - After deciding, return a compact JSON object, without narrating your analysis or reproducing candidates.
+- Make a brief qualitative comparison, then decide. Do not repeatedly reconsider the same candidates.
 - Return ONLY the selected id and the selected offer id when required.
+- The object must be flat: never wrap it in venue, catering, provider, selection or result. Never add a category label, score, justification, name or price.
 - Preserve their exact values and types, including leading zeros in provider IDs.
 - Do not include explanations, comments, or markdown.
 
-Expected output:
-Venue: {"id": "salle_010"}
-Catering: {"id": "traiteur_001", "formula_id": "formule_01"}
-Provider: {"id": "005", "kit_id": 2}
+Expected output according to task (copy the JSON shape only, using actual candidate IDs):
+- task=venue: {"id": "salle_010"}
+- task=catering: {"id": "traiteur_001", "formula_id": "formule_01"}
+- task=provider: {"id": "005", "kit_id": 2}
 """

@@ -63,7 +63,7 @@ def test_explicit_revision_reopens_affected_failed_task_only(status, change):
     untouched = copy.deepcopy(run.event_data["tasks"]["planning"])
     run.revise_event(requirements=change)
     assert all(run.event_data["requirements"][key.replace("_filters", "_constraints")] == value for key, value in change.items())
-    assert run.event_data["tasks"]["venue"]["status"] == "invalidated"
+    assert run.event_data["tasks"]["venue"]["status"] == "pending"
     assert "venue" not in run.attempts
     assert run.event_data["tasks"]["planning"] == untouched
     assert run.event_data["tasks"]["provider"] == {"status": "pending"}
@@ -98,14 +98,14 @@ def test_temporary_venue_ceiling_can_change_without_becoming_a_persistent_constr
     assert "max_budget" not in restored.context("venue")["filters"]
 
 
-def test_local_provider_cap_in_logged_delegation_keeps_global_budget(monkeypatch):
+def test_explicit_local_provider_cap_keeps_global_budget(monkeypatch):
     run = failed_event("trouve le prestataire sur namur pour 2500 euros", task="provider")
     run = EventRun(run.turn_request, event_data=run.event_data, interactive=True)
     before = copy.deepcopy(run.event_data)
     _, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=select_first))
     outcome = run.delegate(decision, "trouve le prestataire sur namur pour 2500 euros", "provider",
-                           requirements={"budget_total": 2500, "provider_filters": {"city": "Namur", "max_budget": 2500}},
+                           requirements={"provider_filters": {"city": "Namur", "max_budget": 2500}},
                            tasks=["provider"])
     assert outcome["status"] == "success"
     assert run.event_data["requirements"]["budget_total"] == 5000
@@ -115,15 +115,15 @@ def test_local_provider_cap_in_logged_delegation_keeps_global_budget(monkeypatch
     assert agent_module.chat.call_count == 1
 
 
-def test_logged_misrouted_provider_budget_revision_does_not_reallocate_event():
+def test_structured_global_budget_is_not_reinterpreted_as_a_local_cap():
     run = failed_event("trouve le prestataire sur namur pour 2500 euros", task="provider")
     before = copy.deepcopy(run.event_data)
     run.revise_event(requirements={"budget_total": 2500}, replace=[], remove=[], unset=[])
-    assert run.event_data["requirements"]["budget_total"] == 5000
-    assert run.event_data["requirements"]["provider_constraints"]["max_budget"] == 2500
-    assert run.event_data["tasks"]["provider"]["status"] == "invalidated"
-    assert run.event_data["results"]["budget"] == before["results"]["budget"]
-    for task in ("venue", "planning", "budget"):
+    assert run.event_data["requirements"]["budget_total"] == 2500
+    assert "max_budget" not in run.event_data["requirements"].get("provider_constraints", {})
+    assert run.event_data["tasks"]["provider"]["status"] == "pending"
+    assert run.event_data["results"]["budget"] is None
+    for task in ("venue", "planning"):
         assert run.event_data["tasks"][task] == before["tasks"][task]
 
 
@@ -193,7 +193,7 @@ def test_explicit_global_budget_still_changes(user_request):
     run = failed_event(user_request)
     run.revise_event(requirements={"budget_total": 4000})
     assert run.event_data["requirements"]["budget_total"] == 4000
-    assert run.event_data["tasks"]["budget"]["status"] == "invalidated"
+    assert run.event_data["tasks"]["budget"]["status"] == "pending"
     assert run.event_data["results"]["budget"] is None
 
 
@@ -203,7 +203,7 @@ def test_local_provider_request_does_not_launch_budgetary():
     budget, _, _, _ = create_all_agents()
     outcome = run.delegate(budget, "répartir le budget de 2500 euros pour la soirée", "budget",
                            requirements={"budget_total": 2500}, tasks=["budget"])
-    assert outcome["status"] == "not_required" and run.event_data == before
+    assert outcome["status"] == "requires_revision" and run.event_data == before
     agent_module.chat.assert_not_called()
 
 
@@ -262,7 +262,7 @@ def test_global_budget_change_in_delegation_requires_explicit_revision_without_l
     assert run.event_data == before and run.scope_declared is False
     run.revise_event(requirements={"budget_total": 6000})
     assert run.event_data["requirements"]["budget_total"] == 6000
-    assert run.event_data["tasks"]["budget"]["status"] == "invalidated"
+    assert run.event_data["tasks"]["budget"]["status"] == "pending"
 
 
 def test_persistent_search_filter_changes_only_through_explicit_revision():
@@ -285,6 +285,6 @@ def test_budget_result_reopens_previously_blocked_selection_but_not_planning(mon
     budget, _, _, _ = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", Mock(return_value=message(json.dumps({"venue": .55, "catering": 0, "provider": .45}))))
     assert run.delegate(budget, "Répartition corrigée", "budget")["status"] == "success"
-    assert run.event_data["tasks"]["provider"]["status"] == "invalidated"
+    assert run.event_data["tasks"]["provider"]["status"] == "pending"
     assert "provider" not in run.attempts
     assert run.event_data["results"]["planning"] == old_planning

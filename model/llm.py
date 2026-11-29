@@ -6,6 +6,7 @@ import uuid
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import openai
 from dotenv import load_dotenv
@@ -105,6 +106,14 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
         .tool_calls  -> la liste des outils que le modèle veut appeler (ou None)
     """
     parametres = {"model": MODELE, "messages": messages, "temperature": temperature}
+    if agent == "decision making agent":
+        # Une sélection contient quelques IDs ; le plafond couvre aussi sa réparation.
+        parametres["max_tokens"] = 1024
+        if urlsplit(BASE_URL).hostname == "openrouter.ai":
+            # JSON mode conserve aussi le retour métier {"error": ...} et les outils ReAct.
+            parametres["response_format"] = {"type": "json_object"}
+            parametres["extra_body"] = {"reasoning": {"effort": "low"},
+                                         "provider": {"require_parameters": True}}
     if tools:
         parametres["tools"] = tools
         parametres["tool_choice"] = "auto"

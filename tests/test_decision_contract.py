@@ -170,7 +170,7 @@ def test_real_scenario_two_messages_saved_reopened_and_useful_revision(monkeypat
     supervisor = create_orchestrator()
     supervisor._bind(run)
     result = supervisor.fonctions["revise_event"](requirements={"location_scope": "province_fallback"})
-    assert result["status"] == "updated" and run.event_data["tasks"]["venue"]["status"] == "invalidated"
+    assert result["status"] == "updated" and run.event_data["tasks"]["venue"]["status"] == "pending"
     assert run.event_data["results"]["planning"] == original_plan and run.event_data["results"]["budget"] == original_budget
     def choose(messages, **kwargs):
         payload = json.loads(messages[1]["content"])
@@ -267,9 +267,9 @@ def test_unknown_null_budget_does_not_erase_known_budget_but_explicit_unlimited_
     assert "budget_total" not in run.event_data["requirements"] and run.event_data["results"]["budget"] is None
 
 
-def test_unknown_headcount_and_budget_are_not_manufactured_from_schema_examples():
+def test_structured_headcount_and_budget_are_not_silently_discarded():
     run = EventRun("Organise un événement à Namur", interactive=True)
-    assert run.supervisor_requirements({"guests": 100, "budget_total": 0}) == {}
+    assert run.supervisor_requirements({"guests": 100, "budget_total": 0}) == {"guests": 100, "budget_total": 0}
 
 
 def test_legacy_accessibility_and_seating_are_removed():

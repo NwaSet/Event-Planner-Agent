@@ -165,7 +165,7 @@ def test_no_match_stays_terminal_after_reopening_until_relevant_revision(monkeyp
     assert resumed.delegate(specialist, "Reformulation", "venue")["status"] == "reused"
     assert resumed.counters["llm_calls"] == 0
     resumed.revise_event(requirements={"venue_constraints": {"ids": ["salle_054"]}})
-    assert resumed.event_data["tasks"]["venue"]["status"] == "invalidated"
+    assert resumed.event_data["tasks"]["venue"]["status"] == "pending"
     monkeypatch.setattr(agent_module, "chat", choose)
     assert resumed.delegate(specialist, "Nouveau choix", "venue")["status"] == "success"
     assert resumed.counters["llm_calls"] == resumed.counters["delegations"] == 1
@@ -188,7 +188,7 @@ def test_targeted_revision_keeps_independent_results_and_financial_calculations(
     costs = run.costs()
     run.revise_event(requirements={"provider_constraints": {"max_budget": 1}})
     assert run.event_data["requirements"]["budget_total"] == 10000
-    assert run.event_data["tasks"]["provider"]["status"] == "invalidated"
+    assert run.event_data["tasks"]["provider"]["status"] == "pending"
     assert run.event_data["results"]["providers"] == []
     for key in ("planning", "budget", "venue"):
         assert run.event_data["results"][key] == previous[key]

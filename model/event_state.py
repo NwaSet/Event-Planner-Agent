@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from .agents import tools
 from .finance import amount, money, venue_cost, catering_cost, provider_cost, financial_lines
 from .agents.search import (CATALOGS, check_schedule, compact_tool, load_catalogs, search_candidates,
-                            compatible, normalize_arguments, event_type_error)
+                            normalize_arguments, event_type_error)
 
 
 PENDING = ("pending", "invalidated")
@@ -173,11 +173,16 @@ class EventRun:
         for approval in [workflow["plan_approval"], workflow["pending_input"], *workflow["approval_archive"]]:
             if approval and "plan" in approval:
                 approval["plan"] = compact_plan(approval["plan"], approval.get("revision", workflow["revision"]))
-        for outcome in self.event_data["tasks"].values():
+        for task, outcome in self.event_data["tasks"].items():
             for key in ("task", "result", "details"):
                 outcome.pop(key, None)
             if outcome.get("status") == "no_match":
                 outcome["retryable"] = False
+            if outcome.get("status") == "invalidated":
+                outcome["status"] = "pending"  # Lecture des conversations antérieures.
+            if (event_data and self.interactive and outcome.get("status") == "error"
+                    and outcome.get("code") in ("invalid_output", "interrupted_output", "execution_error", "llm_error")):
+                outcome["retryable"] = True  # Nouveau tour humain : le spécialiste peut être relancé, sans invalider les succès.
         self.catalogs = load_catalogs()
         # Garde-fou ciblé : conserver une catégorie explicitement nommée dans la demande.
         # Les autres interprétations et les choix qualitatifs restent confiés aux agents.
@@ -351,46 +356,24 @@ class EventRun:
             self.validate_planning(encode(requirements["planning"]), requirements)
         if requirements.get("document_kind", "synthesis") not in ("email", "synthesis"):
             raise ValueError("Type de document inconnu.")
-        # Vérifier les décisions déjà acquises si de nouvelles contraintes arrivent.
+        # Les faits validés sont conservés ; seuls les choix devenus incompatibles sont réouverts.
         self.event_data["requirements"] = requirements
-        try:
-            if self.event_data["results"]["planning"]:
-                self.validate_planning(encode(self.event_data["results"]["planning"]))
-            self.check_selections()
-        except (ValueError, TypeError, KeyError):
-            self.event_data["requirements"] = previous
-            raise
-        if self.interactive and any(previous.get(key) != requirements.get(key)
-                                    for key in set(previous) | set(requirements) if key != "document_kind"):
-            self.material_change("Nouvelles contraintes enregistrées")
-        if total is not None and any(category in self.event_data["tasks"] for category in CATALOGS):
-            self.event_data["tasks"].setdefault("budget", {"status": "pending"})
-        self.reconcile_budget_task()
-        if requirements.get("document_kind"):
-            self.event_data["tasks"].setdefault("documents", {"status": "pending"})
         if "planning" in requirements:
             self.event_data["results"]["planning"] = deepcopy(requirements["planning"])
             self.event_data["tasks"]["planning"] = {"status": "success"}
-
-    def check_selections(self):
-        """Ne pas certifier une décision devenue incompatible avec une contrainte tardive."""
-        for category in CATALOGS:
-            row = self.selected_row(category)
-            if not row:
-                continue
-            context = self.context(category)
-            context["skip_proximity"] = True
-            if "ids" in context["filters"] and row["id"] not in context["filters"]["ids"]:
-                raise ValueError(f"Identifiant {category} déjà choisi incompatible avec la nouvelle contrainte.")
-            found = search_candidates(category, {**context["filters"], "ids": [row["id"]]},
-                                      catalogs=self.catalogs, context=context)
-            if not found["candidates"]:
-                raise ValueError(f"La nouvelle contrainte est incompatible avec {category} déjà choisi.")
-            if category != "venue":
-                field, offer_key = ("formules", "formula_id") if category == "catering" else ("kits", "kit_id")
-                selection = self.event_data["results"]["catering"] if category == "catering" else self.event_data["results"]["providers"][0]
-                if not any(offer["id"] == selection[offer_key] for offer in found["candidates"][0][field]):
-                    raise ValueError(f"Offre {category} déjà choisie incompatible avec la nouvelle contrainte.")
+        elif requirements != previous and self.event_data["results"]["planning"]:
+            try:
+                self.validate_planning(encode(self.event_data["results"]["planning"]))
+            except ValueError:
+                self.invalidate("planning", "Planning à réévaluer selon les exigences enregistrées.")
+        if requirements != previous:
+            self.recheck_choices()
+        if self.interactive and any(previous.get(key) != requirements.get(key)
+                                    for key in set(previous) | set(requirements) if key != "document_kind"):
+            self.material_change("Nouvelles contraintes enregistrées")
+        self.reconcile_budget_task()
+        if requirements.get("document_kind"):
+            self.event_data["tasks"].setdefault("documents", {"status": "pending"})
 
     def validate_planning(self, text, requirements=None):
         req = requirements if requirements is not None else self.event_data["requirements"]
@@ -406,32 +389,22 @@ class EventRun:
             raise ValueError("La date imposée doit être conservée.")
         if req.get("planning") and planning != req["planning"]:
             raise ValueError("Les horaires imposés doivent être conservés.")
-        for category in (() if self.interactive else ("venue", "catering")):
-            row = self.selected_row(category)
-            if row and not compatible(category, row, {**self.context(category), "planning": planning}):
-                raise ValueError(f"Horaires incompatibles avec {category} déjà choisi.")
 
     def validate_budget(self, text):
         budget = parse_object(text)
+        categories = self.get_budget_context()["categories"]
+        if categories is None:
+            raise ValueError("Enregistrez les catégories demandées avant de répartir le budget.")
         if set(budget) != set(CATALOGS):
             raise ValueError("Le budget exige venue, catering et provider.")
         for category, value in budget.items():
-            if (type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
-                    or not math.isclose(value * 20, round(value * 20), abs_tol=1e-8)):
-                raise ValueError("Proportions finies entre 0 et 1, multiples de 0.05 attendues.")
-            if (self.scope_declared or self.interactive) and category not in self.event_data["tasks"] and value != 0:
+            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError("Proportions finies entre 0 et 1 attendues.")
+            if category not in categories and value != 0:
                 raise ValueError(f"La catégorie {category} n'est pas demandée.")
-        expected = 1 if not (self.scope_declared or self.interactive) or any(category in self.event_data["tasks"] for category in CATALOGS) else 0
+        expected = 1 if categories else 0
         if not math.isclose(sum(budget.values()), expected, abs_tol=1e-8):
             raise ValueError(f"La somme des proportions doit valoir {expected}.")
-        if self.interactive:
-            return  # record réévalue les choix avec la nouvelle allocation validée.
-        previous = self.event_data["results"]["budget"]
-        self.event_data["results"]["budget"] = budget
-        try:
-            self.check_selections()
-        finally:
-            self.event_data["results"]["budget"] = previous
 
     def selected_row(self, category):
         if category == "provider":
@@ -487,9 +460,13 @@ class EventRun:
             elif req.get("province"):
                 filters.setdefault("province", req["province"])
         total = req.get("budget_total")
-        if total is not None and self.event_data["results"]["budget"]:
-            allocated = round(total * self.event_data["results"]["budget"][task], 2)
-            filters["max_budget"] = min(filters.get("max_budget", allocated), allocated)
+        if total is not None:
+            spent = sum((money(detail["known_ttc"]) for category, detail in self.costs()["details"].items()
+                         if not self.selected_row(task) and category != task and detail["known_ttc"] is not None), money(0))
+            ceiling = amount(max(money(0), money(total) - spent))
+            if self.event_data["results"]["budget"]:
+                ceiling = min(ceiling, round(total * self.event_data["results"]["budget"][task], 2))
+            filters["max_budget"] = min(filters.get("max_budget", ceiling), ceiling)
         weather = self.relevant_weather(filters.get("city")) if task == "venue" else None
         return {"filters": filters, "planning": self.event_data["results"]["planning"], "date": req.get("date"),
                 **({"weather": weather} if weather else {}),
@@ -520,9 +497,9 @@ class EventRun:
 
     def get_budget_context(self):
         req = self.event_data["requirements"]
+        categories = [key for key in CATALOGS if key in self.event_data["tasks"]]
         context = {"requirements": {key: req[key] for key in ("budget_total", "preferences") if key in req},
-                   "categories": [key for key in CATALOGS if key in self.event_data["tasks"]]
-                                 if self.scope_declared or self.interactive else None}
+                   "categories": categories if categories or self.scope_declared else None}
         if self.event_data["results"]["budget"]:
             context["previous_allocation"] = self.event_data["results"]["budget"]
         costs = self.costs()
@@ -569,30 +546,8 @@ class EventRun:
                 "contact_note": "Coordonnées absentes du catalogue : ne pas inventer d'adresse. Brouillon uniquement ; aucune disponibilité ni réservation confirmée."}
 
     def services_available(self, venue):
-        """Écarter une impasse objective sans choisir les fournisseurs à la place du LLM."""
-        if venue["id"] in self.event_data["workflow"]["rejected_venues"]:
-            return False
-        for category in ("catering", "provider"):
-            if category not in self.event_data["tasks"]:
-                continue
-            context = self.context(category)
-            context["venue"] = venue
-            context["skip_proximity"] = True  # Vérifier la faisabilité avant de classer les villes.
-            selected = self.selected_row(category)
-            if selected:
-                if not compatible(category, selected, context):
-                    if self.event_data["workflow"]["venue_replacement_pending"]:
-                        continue  # Le nouveau choix de salle fera réévaluer ce fournisseur seulement.
-                    return False
-                continue
-            result = search_candidates(category, {**context["filters"], "limit": 1},
-                                       catalogs=self.catalogs, context=context)
-            if result["status"] in ("invalid_filters", "error"):
-                # Un effectif manquant ou un catalogue indisponible ne condamne pas la salle.
-                continue
-            if result["status"] == "no_match":
-                return False
-        return True
+        """Conserver les exclusions explicites lors du remplacement de salle."""
+        return venue["id"] not in self.event_data["workflow"]["rejected_venues"]
 
     def search_options(self, task, filters, context, accept=None):
         result = search_candidates(task, filters, catalogs=self.catalogs, context=context, accept=accept)
@@ -620,10 +575,6 @@ class EventRun:
         previous_filters = deepcopy(self.search_filters)
         try:
             if self.interactive:
-                scoped = self.scoped_budget(requirements)
-                if task == "budget" and scoped != requirements:
-                    return {"status": "not_required", "reason": "Plafond du prestataire uniquement ; budget global conservé."}
-                requirements = scoped
                 temporary = None
                 if task in CATALOGS and isinstance(requirements, dict):
                     requirements = deepcopy(requirements)
@@ -645,7 +596,6 @@ class EventRun:
                     self.context(task)  # Refuser toute relaxation implicite d'un filtre persistant.
                     if self.recheck_choices():
                         self.material_change("Sélection incompatible avec le nouveau filtre de recherche")
-                self.reopen_changed_failures(failed, reset_attempts=False)
         except ConstraintRevisionRequired as error:
             if self.interactive:
                 self.event_data.clear()
@@ -666,6 +616,8 @@ class EventRun:
         self.event_data["tasks"].setdefault(task, {"status": "pending"})
         if self.interactive and (task == "budget" or task in CATALOGS):
             self.refresh_budget_scope()
+        if self.interactive:
+            self.reopen_changed_failures(failed, reset_attempts=False)
         if self.interactive and task == "documents" and self.event_data["tasks"][task]["status"] == "skipped":
             self.event_data["tasks"][task] = {"status": "pending"}
         if task == "documents" and self.interactive:
@@ -674,45 +626,14 @@ class EventRun:
                 recipient = document.get("recipient")
                 if not recipient:
                     return self.clarify_document("À qui adresser cet email : salle, traiteur, prestataire ou invités ?")
-                if recipient in CATALOGS and not self.selected_row(recipient):
-                    recipient_task = self.event_data["tasks"].get(recipient)
-                    if recipient_task and recipient_task["status"] in PENDING:
-                        return {"status": "not_ready", "task": task, "requires": recipient}
-                    if recipient_task:
-                        return self.record(task, {"status": "blocked", "code": "missing_selection",
-                                                  "error": "Email en attente : aucun destinataire compatible sélectionné."})
-                    return self.clarify_document("Aucun destinataire sélectionné pour cette catégorie. À qui adresser cet email, ou faut-il d'abord choisir ce service ?")
                 demande = "Rédiger le document décrit dans document, selon sa demande utilisateur et les seules données fournies. Aucune réservation confirmée."
-        if (task == "documents" and self.document_kind() == "email"
-                and "venue" in self.event_data["tasks"] and not self.event_data["results"]["venue"]):
-            venue_status = self.event_data["tasks"]["venue"]["status"]
-            if venue_status in PENDING:
-                return {"status": "not_ready", "task": task, "requires": "venue"}
-            reused = self.begin_attempt(task, {"venue": None})
-            if reused:
-                return reused
-            return self.record(task, {"status": "blocked", "code": "missing_selection", "error": "Email en attente : aucune salle sélectionnée ; lieu et compatibilité à confirmer."})
         is_email = task == "documents" and self.document_kind() == "email"
-        if is_email:
-            pending = [name for name, outcome in self.event_data["tasks"].items()
-                       if name != "documents" and outcome["status"] in PENDING]
-            if pending:
-                return {"status": "not_ready", "task": task, "requires": pending[0]}
         if task == "budget" and self.event_data["requirements"].get("budget_total") is None:
-            return self.record(task, {"status": "skipped", "reason": "Aucun plafond connu : répartition inutile."})
-        # Seul un plafond connu exige une répartition avant les achats multiples.
-        if task in CATALOGS and self.event_data["requirements"].get("budget_total") is not None and not self.event_data["results"]["budget"]:
-            self.event_data["tasks"].setdefault("budget", {"status": "pending"})
-            budget_status = self.event_data["tasks"].get("budget", {}).get("status", "pending")
-            if budget_status not in PENDING:
-                return self.record(task, {"status": "blocked", "error": "Répartition du budget indisponible ; plafond conservé."})
-            return {"status": "not_ready", "task": task, "requires": "budget"}
-        if task in ("catering", "provider") and "venue" in self.event_data["tasks"] and not self.selected_row("venue"):
-            if self.event_data["tasks"]["venue"]["status"] in PENDING:
-                return {"status": "not_ready", "task": task, "requires": "venue"}
-            if not self.event_data["requirements"].get("city") and not self.event_data["requirements"].get("province"):
-                return self.record(task, {"status": "blocked", "code": "missing_selection",
-                                          "error": "Aucun lieu connu pour rechercher les services indépendamment de la salle."})
+            self.reconcile_budget_task()
+            return {"task": task, **self.event_data["tasks"][task]}
+        if task == "budget" and self.get_budget_context()["categories"] is None:
+            return {"status": "not_ready", "task": task, "requires": "tasks",
+                    "reason": "Enregistrez avec revise_event(tasks=...) toutes les prestations demandées (venue, catering, provider) avant Budgetary."}
         try:
             context = self.context(task)
         except (ValueError, TypeError, KeyError) as error:
@@ -757,7 +678,7 @@ class EventRun:
             if result["status"] not in ("matched", "needs_search"):
                 if task == "venue" and result["status"] == "no_match":
                     result["error"] = ("Aucune salle compatible avec les contraintes obligatoires ("
-                                       + describe_filters(context["filters"]) + ") et les services demandés. Disponibilité non vérifiée.")
+                        + describe_filters(context["filters"]) + "). Disponibilité non vérifiée.")
                 outcome = self.record(task, {"status": result["status"], "error": result.get("error", "Recherche impossible.")})
                 return outcome
             proposed = list(result["candidates"])
@@ -793,7 +714,8 @@ class EventRun:
                 selected = parse_object(text)
                 offer_key = {"catering": "formula_id", "provider": "kit_id"}.get(task)
                 if set(selected) != ({"id", offer_key} if offer_key else {"id"}):
-                    raise ValueError("Retournez uniquement id et, si nécessaire, formula_id ou kit_id.")
+                    raise ValueError(f"Pour {task}, retournez un objet JSON plat avec uniquement "
+                                     f"{'id et ' + offer_key if offer_key else 'id'}, sans enveloppe {task} ni explication.")
                 candidates = [row for row in proposed if type(selected["id"]) is type(row["id"]) and row["id"] == selected["id"]]
                 if not candidates:
                     raise ValueError("Identifiant absent des candidats compatibles proposés.")
@@ -857,7 +779,7 @@ class EventRun:
         return outcome
 
     def begin_attempt(self, task, relevant):
-        """Deux tentatives au plus, la seconde seulement si le contexte utile change."""
+        """Deux tentatives par tour ; une erreur technique n'exige pas d'inventer de nouvelles contraintes."""
         previous = self.event_data["tasks"].get(task, {})
         attempt = self.attempts.get(task, {"count": 0, "input": None})
         if previous.get("status") not in (None, *PENDING):
@@ -866,7 +788,7 @@ class EventRun:
                 reason = "Résultat validé ou erreur permanente pour cette exécution."
             elif attempt["count"] >= 2:
                 reason = "Limite de deux tentatives atteinte."
-            elif relevant == attempt["input"]:
+            elif relevant == attempt["input"] and previous.get("code") not in ("invalid_output", "interrupted_output", "execution_error", "llm_error"):
                 reason = "Paramètres pertinents inchangés ; aucune nouvelle tentative."
             if reason:
                 return {"status": "reused", "task": task, "outcome": previous["status"],
@@ -911,9 +833,15 @@ class EventRun:
                    for task, outcome in self.event_data["tasks"].items())
 
     def record(self, task, outcome):
+        if outcome["status"] in ("invalid_filters", "limit", "blocked"):
+            outcome = {**outcome, "code": outcome.get("code", outcome["status"]), "status": "error"}
         failed = self.failed_contexts() if self.interactive else {}
         document = self.event_data["tasks"].get(task, {}).get("document") if task == "documents" else None
         old_venue = self.selected_row("venue") if task == "venue" else None
+        if task == "venue" and old_venue is None and self.event_data["workflow"]["venue_replacement_pending"]:
+            previous = next((item["result"] for item in reversed(self.event_data["workflow"]["decision_archive"])
+                             if item["task"] == "venue"), None)
+            old_venue = next((row for row in self.catalogs["venue"] if previous and row["id"] == previous["id"]), None)
         field = {"provider": "providers", "documents": "documents"}.get(task, task)
         if self.interactive and outcome["status"] == "success" and task != "documents":
             value = [outcome["result"]] if field == "providers" else outcome["result"]
@@ -923,8 +851,7 @@ class EventRun:
             outcome = {**outcome, "error_kind": "temporary_output"}
         elif outcome.get("code") == "impossible" or outcome["status"] == "no_match":
             outcome = {**outcome, "error_kind": "business_impossibility"}
-        retryable = (outcome["status"] in ("error", "invalid_filters", "blocked")
-                     and outcome.get("code") not in ("llm_error", "missing_selection"))
+        retryable = outcome["status"] == "error" and outcome.get("code") not in ("impossible", "limit", "missing_selection", "llm_error")
         outcome = {"task": task, **outcome, "retryable": retryable and self.attempts.get(task, {}).get("count", 0) < 2}
         self.event_data["tasks"][task] = {key: value for key, value in outcome.items() if key not in ("task", "result", "details")}
         if document:
@@ -941,14 +868,14 @@ class EventRun:
             self.event_data["results"][field] = [outcome["result"]] if field in ("providers", "documents") else outcome["result"]
             if task == "venue":
                 new_venue = self.selected_row("venue")
-                if not old_venue or old_venue["lieux"] != new_venue["lieux"]:
+                if old_venue and old_venue["lieux"] != new_venue["lieux"]:
                     for category in ("catering", "provider"):
                         if self.selected_row(category):
                             self.invalidate(category, "Recherche à recentrer sur la nouvelle salle.")
             if task == "budget" and self.interactive:
                 self.event_data["workflow"]["budget_categories"] = [category for category in CATALOGS if category in self.event_data["tasks"]]
-            if self.interactive and task in ("planning", "budget", "venue"):
-                self.recheck_choices()
+            if task in ("planning", "budget", "venue"):
+                self.recheck_choices(selected_task=task)
                 if task == "venue":
                     self.event_data["workflow"]["venue_replacement_pending"] = False
                 self.reopen_changed_failures(failed)
@@ -1004,12 +931,14 @@ class EventRun:
         if remove:
             self.event_data["tasks"].pop(task, None)
         else:
-            self.event_data["tasks"][task] = {"status": "invalidated", "error": reason}
+            self.event_data["tasks"][task] = {"status": "pending", "error": reason}
 
-    def recheck_choices(self):
-        """Capacité, horaires, offres, plafonds et fournisseurs imposés, sans nouveau choix Python."""
+    def recheck_choices(self, selected_task=None):
+        """Réévaluer les contraintes explicites et chiffrées, sans nouveau choix Python."""
         invalidated = []
         for category in CATALOGS:
+            if category == selected_task:
+                continue  # La sortie de cette sélection vient déjà d'être validée.
             field = "providers" if category == "provider" else category
             selection = (self.event_data["results"][field][0] if self.event_data["results"][field] else None) if category == "provider" else self.event_data["results"][field]
             if not selection:
@@ -1030,7 +959,7 @@ class EventRun:
 
     def revise_event(self, requirements=None, replace=None, remove=None, unset=None):
         """Appliquer une modification explicite du Supervisor ; transaction locale et contrôles existants."""
-        requirements = self.scoped_budget(business_requirements({} if requirements is None else requirements))
+        requirements = business_requirements({} if requirements is None else requirements)
         replace, remove, unset = ([] if value is None else value for value in (replace, remove, unset))
         if isinstance(unset, list):
             unset = [key.replace("_filters", "_constraints") if isinstance(key, str) else key for key in unset]
@@ -1100,7 +1029,7 @@ class EventRun:
             if candidate == before["requirements"]:
                 # Remplacer un résultat absent ne constitue pas un nouveau critère de recherche.
                 replace = [task for task in replace if before["tasks"].get(task, {}).get("status")
-                           not in ("error", "no_match", "invalid_filters", "blocked", "limit")]
+                           != "no_match"]
                 if not replace and not remove:
                     return {"status": "unchanged"}
             self.material_change("Modification demandée par l'utilisateur")
@@ -1122,7 +1051,8 @@ class EventRun:
                     if self.selected_row(category):
                         self.invalidate(category, "Localisation modifiée : attendre la nouvelle salle.")
             if before["requirements"].get("budget_total") != candidate.get("budget_total"):
-                self.invalidate("budget", "Budget modifié.", remove=candidate.get("budget_total") is None)
+                if "budget" in before["tasks"] or before["results"]["budget"]:
+                    self.invalidate("budget", "Budget modifié.", remove=candidate.get("budget_total") is None)
             if schedule_changed:
                 self.invalidate("planning", "Date ou horaires à réévaluer.")
                 if candidate.get("planning"):
@@ -1145,29 +1075,6 @@ class EventRun:
             self.turn_actions = actions
             self.search_filters = previous_filters
             raise
-
-    def scoped_budget(self, requirements):
-        """Garde-fou de la trace : un montant explicitement demandé pour le seul prestataire est local."""
-        if not self.interactive or not isinstance(requirements, dict) or requirements.get("budget_total") is None:
-            return requirements
-        if requirements["budget_total"] == self.event_data["requirements"].get("budget_total"):
-            return requirements  # Répéter le plafond global courant ne le modifie pas.
-        wording = tools._normalize(self.turn_request)
-        if (not re.search(r"\bprestataires?\b", wording)
-                or re.search(r"\b(?:global|total|evenement|salle|traiteur|ensemble)\b", wording)
-                or re.search(r"\b(?:sans|pas de|aucun) prestataire", wording)):
-            return requirements
-        amounts = {float(re.sub(r"\s", "", value).replace(",", "."))
-                   for value in re.findall(r"(\d(?:[\d\s]*\d)?(?:[.,]\d{1,2})?)\s*(?:euros?\b|eur\b|€)", wording)}
-        if len(amounts) != 1 or requirements["budget_total"] not in amounts:
-            raise ValueError("Plafond du prestataire ambigu : préciser provider_filters.max_budget sans modifier budget_total.")
-        scoped = deepcopy(requirements)
-        ceiling = scoped.pop("budget_total")
-        filters = scoped.setdefault("provider_constraints", {})
-        if not isinstance(filters, dict) or filters.get("max_budget", ceiling) != ceiling:
-            raise ValueError("Plafonds du prestataire contradictoires.")
-        filters["max_budget"] = ceiling
-        return scoped
 
     @staticmethod
     def explicit_document_request(text):
@@ -1296,11 +1203,6 @@ class EventRun:
                 continue
             if value is None or value == "":
                 continue  # Inconnu ; une suppression explicite utilise unset.
-            if key in ("guests", "budget_total"):
-                numbers = {float(re.sub(r"\s", "", token).replace(",", "."))
-                           for token in re.findall(r"\b\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?\b", text)}
-                if type(value) in (int, float) and value not in numbers:
-                    continue
             if key == "planning" and value == self.event_data["results"]["planning"]:
                 continue  # Une date proposée ne devient pas un horaire imposé par répétition.
             if key == "rental_period" and not re.search(r"\b(?:soiree?|journee)\b", text):
@@ -1454,14 +1356,14 @@ class EventRun:
             if not row:
                 continue
             if category == "venue":
-                period = self.context("venue")["filters"].get("rental_period")
+                period = req.get("venue_constraints", {}).get("rental_period", req.get("rental_period"))
                 detail = venue_cost(row, tools._normalize(period) if period else None)
                 known["venue_ttc"], deposit = detail["known_ttc"], detail["deposit"]
                 if detail["period_assumed"]:
                     missing.append("Période de location à confirmer : tarif journée utilisé par défaut, tarif soirée également indiqué.")
             elif category == "catering":
                 detail = catering_cost(row, self.selection_details(category)["offer"],
-                                       self.context(category)["filters"].get("guests"))
+                                       req.get("guests", req.get("catering_constraints", {}).get("guests")))
                 if detail["known_ttc"] is not None:
                     known["catering_ttc"] = detail["known_ttc"]
                 else:
@@ -1519,10 +1421,6 @@ class EventRun:
         for task, outcome in self.event_data["tasks"].items():
             if outcome["status"] not in ("success", "skipped"):
                 unresolved = outcome.get("error", "tâche non terminée")
-                if (task == "documents" and outcome["status"] in PENDING
-                        and self.event_data["requirements"].get("document_kind") == "email"
-                        and "venue" in self.event_data["tasks"] and not self.event_data["results"]["venue"]):
-                    unresolved = "Email en attente : aucune salle sélectionnée ; destinataire inconnu"
                 lines.append(f"Non résolu — {labels.get(task, task)} : {unresolved.rstrip('.')}.")
         for document in self.event_data["results"]["documents"]:
             label = ("Brouillon approuvé" if document.get("approved") is True else

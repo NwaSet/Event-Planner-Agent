@@ -130,8 +130,9 @@ def search_candidates(category, filters=None, *, catalogs=None, context=None, ac
         problem = event_type_error(cleaned.get("event_type"), (context or {}).get("request", ""))
         if problem:
             return {"status": "invalid_filters", "error": problem, "candidates": []}
-        if category == "catering" and "max_budget" in cleaned and "guests" not in cleaned:
-            return {"status": "invalid_filters", "error": "Budget traiteur : effectif nécessaire.", "candidates": []}
+        partial_budget = category == "catering" and "max_budget" in cleaned and "guests" not in cleaned
+        if partial_budget:
+            matching_filters.pop("max_budget", None)  # Prix total inconnu : sélection provisoire, plafond conservé.
         # Une liste d'identifiants imposée vide signifie un conflit, pas l'absence de filtre.
         if filters is not None and filters.get("ids") == []:
             return {"status": "no_match", "error": "Aucun identifiant autorisé.", "candidates": []}
@@ -149,7 +150,7 @@ def search_candidates(category, filters=None, *, catalogs=None, context=None, ac
                 candidate = dict(row)
                 candidate[offers_key] = [offer for offer in row[offers_key]
                                         if matches({**row, offers_key: [offer]}, matching_filters)
-                                        and fits_budget(category, row, offer, cleaned)]
+                                        and fits_budget(category, row, offer, matching_filters)]
                 if not candidate[offers_key]:
                     continue
             candidates.append(project(category, candidate))
@@ -163,6 +164,7 @@ def search_candidates(category, filters=None, *, catalogs=None, context=None, ac
         return {"status": "matched" if candidates else "no_match",
                 "total": len(candidates), "shown": min(limit, len(candidates)),
                 "filters": cleaned,
+                **({"budget_note": "Effectif manquant : respect du plafond à vérifier avant validation du coût total."} if partial_budget else {}),
                 **({"location_search": location} if location else {}),
                 "candidates": candidates[:limit], "availability": "non vérifiée",
                 **({"truncated": len(candidates) > limit, "order": "commune compatible la plus proche, sans classement qualitatif"} if candidates else {}),

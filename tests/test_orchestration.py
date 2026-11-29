@@ -12,7 +12,7 @@ import pytest
 from model import agent as agent_module, event_state, llm, trace
 from model.agent import Agent
 from model.agents import create_all_agents, tools
-from model.agents.search import compact_tool, load_catalogs, search_candidates
+from model.agents.search import compact_tool, compatible, load_catalogs, search_candidates
 from model.event_orchestrator import create_orchestrator
 from model.event_state import EventRun, encode
 
@@ -268,8 +268,8 @@ def test_expansion_allows_previously_selected_provider_without_exclusivity(monke
     _, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
     assert run.delegate(decision, "Salle", "venue")["status"] == "success"
-    assert run.event_data["results"]["providers"] == []  # La nouvelle commune impose une recherche de proximité.
-    assert run.event_data["tasks"]["provider"]["status"] == "invalidated"
+    assert run.event_data["results"]["providers"] == [{"id": "002", "kit_id": 1}]  # Première salle : service compatible conservé.
+    assert run.event_data["tasks"]["provider"]["status"] == "success"
 
 
 def test_expansion_cannot_be_redirected_to_another_province_by_tool(monkeypatch):
@@ -435,30 +435,29 @@ def test_corrected_preferences_retry_after_first_failure_without_losing_scope(mo
     assert run.event_data["results"]["planning"] == PLANNING and run.counters["llm_calls"] == 1
 
 
-def test_changed_relevant_parameters_retry_once_but_rewording_does_not(monkeypatch):
+def test_temporary_error_retries_once_without_inventing_new_preferences(monkeypatch):
     run = EventRun("Proposer une date")
     _, _, planning, _ = create_all_agents()
     chat = Mock(return_value=message("{}"))
     monkeypatch.setattr(agent_module, "chat", chat)
     assert run.delegate(planning, "Date", "planning", requirements={"preferences": "soir"})["retryable"]
     assert chat.call_count == 2  # une réparation JSON dans la première délégation
-    assert run.delegate(planning, "Une autre formulation", "planning")["status"] == "reused"
-    assert chat.call_count == 2
-    result = run.delegate(planning, "Date", "planning", requirements={"preferences": "après-midi"})
+    result = run.delegate(planning, "Réessayer", "planning")
     assert result["status"] == "error" and not result["retryable"]
     assert chat.call_count == 4 and run.counters["delegations"] == 2
     result = run.delegate(planning, "Date", "planning", requirements={"preferences": "matin"})
     assert result["status"] == "reused" and chat.call_count == 4
 
 
-def test_missing_headcount_can_be_added_to_repair_catering(monkeypatch):
+def test_missing_headcount_can_be_added_after_provisional_catering(monkeypatch):
     run = prepared({"city": "Namur", "catering_filters": {"max_budget": 5000}}, ["catering"])
     _, _, _, decision = create_all_agents()
-    first = run.delegate(decision, "Traiteur", "catering")
-    assert first["status"] == "invalid_filters" and first["retryable"]
     monkeypatch.setattr(agent_module, "chat", select_first)
+    first = run.delegate(decision, "Traiteur", "catering")
+    assert first["status"] == "success"
+    assert run.costs()["details"]["catering"]["known_ttc"] is None
     second = run.delegate(decision, "Traiteur", "catering", requirements={"catering_filters": {"guests": 40}})
-    assert second["status"] == "success"
+    assert second["status"] == "reused"
     assert run.context("catering")["filters"]["max_budget"] == 5000
     assert run.context("catering")["filters"]["guests"] == 40
 
@@ -682,7 +681,7 @@ def test_c_multiple_delegations_without_a_declared_plan(monkeypatch):
     venue = next(row for row in load_catalogs()["venue"] if row["id"] == data["results"]["venue"]["id"])
     caterer = next(row for row in load_catalogs()["catering"] if row["id"] == data["results"]["catering"]["id"])
     assert venue["lieux"]["commune"] == "Namur"
-    assert event_state.compatible("catering", caterer, {"venue": venue})
+    assert compatible("catering", caterer, {"venue": venue})
     assert supervisor.counters["llm_calls"] == 5
 
 
@@ -736,27 +735,29 @@ def test_unlimited_budget_skips_specialist_without_llm(monkeypatch):
     assert run.event_data["results"]["budget"] is None and not run.successful()
 
 
-def test_late_planning_respects_existing_venue_and_repairs_once(monkeypatch):
+def test_late_planning_reopens_incompatible_venue_without_repairing_valid_schedule(monkeypatch):
     run = prepared({"venue_filters": {"ids": ["salle_001"]}}, ["venue", "planning"])
     _, _, planning, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
     assert run.delegate(decision, "Salle d'abord", "venue")["status"] == "success"
-    chat = Mock(side_effect=[message(encode({"start": "2026-12-19T20:00", "end": "2026-12-20T03:00"})),
-                             message(encode(PLANNING))])
+    schedule = {"start": "2026-12-19T20:00", "end": "2026-12-20T03:00"}
+    chat = Mock(return_value=message(encode(schedule)))
     monkeypatch.setattr(agent_module, "chat", chat)
     assert run.delegate(planning, "Horaires compatibles", "planning")["status"] == "success"
-    assert chat.call_count == 2
+    assert chat.call_count == 1
     assert json.loads(chat.call_args.args[0][1]["content"])["venue_constraints"]["heure_fin_musique"] == "02:00"
-    assert run.event_data["results"]["planning"] == PLANNING
+    assert run.event_data["results"]["planning"] == schedule
+    assert run.event_data["results"]["venue"] is None
+    assert run.event_data["tasks"]["venue"]["status"] == "pending"
 
 
-def test_provider_waits_for_venue_then_honors_user_supplier_id(monkeypatch):
+def test_provider_can_precede_venue_and_honors_user_supplier_id(monkeypatch):
     run = prepared({"provider_filters": {"ids": ["005"]}}, ["provider", "venue"])
     _, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
-    assert run.delegate(decision, "Prestataire d'abord", "provider")["requires"] == "venue"
+    assert run.delegate(decision, "Prestataire d'abord", "provider")["status"] == "success"
     assert run.delegate(decision, "Salle", "venue")["status"] == "success"
-    assert run.delegate(decision, "Prestataire choisi par l'utilisateur", "provider")["status"] == "success"
+    assert run.delegate(decision, "Prestataire choisi par l'utilisateur", "provider")["status"] == "reused"
     assert run.event_data["results"]["providers"][0]["id"] == "005"
 
 
@@ -766,8 +767,9 @@ def test_late_budget_cannot_validate_a_previously_overpriced_selection(monkeypat
     monkeypatch.setattr(agent_module, "chat", select_first)
     assert run.delegate(decision, "Salle", "venue")["status"] == "success"
     run.remember({"budget_total": 1})
-    with pytest.raises(ValueError, match="incompatible"):
-        run.validate_budget('{"venue":1,"catering":0,"provider":0}')
+    run.validate_budget('{"venue":1,"catering":0,"provider":0}')
+    assert run.event_data["results"]["venue"] is None
+    assert run.event_data["tasks"]["venue"]["status"] == "pending"
     assert run.event_data["results"]["budget"] is None
 
 
@@ -802,8 +804,10 @@ def test_missing_catering_headcount_does_not_block_venue(monkeypatch):
     assert run.delegate(budget, "Répartir", "budget")["status"] == "success"
     monkeypatch.setattr(agent_module, "chat", select_first)
     assert run.delegate(decision, "Salle", "venue")["status"] == "success"
-    assert run.delegate(decision, "Traiteur", "catering")["status"] == "invalid_filters"
-    assert run.event_data["results"]["venue"] and not run.successful()
+    assert run.delegate(decision, "Traiteur", "catering")["status"] == "success"
+    assert run.costs()["details"]["catering"]["known_ttc"] is None
+    assert run.event_data["results"]["venue"] and run.successful()
+    assert run.costs()["missing"]  # Succès de sélection provisoire, coût total non certifié.
 
 
 def test_provider_refusal_is_not_repaired_as_json(monkeypatch):
@@ -867,7 +871,6 @@ def test_limited_budget_allocation_and_selected_offer(monkeypatch):
     run = prepared({"budget_total": 5000, "guests": 40, "city": "Namur",
                       "venue_filters": {"rental_period": "soiree"}}, ["venue", "catering", "provider"])
     budget, _, _, decision = create_all_agents()
-    assert run.delegate(decision, "Salle", "venue")["status"] == "not_ready"
     monkeypatch.setattr(agent_module, "chat", Mock(return_value=message('{"venue":0.4,"catering":0.3,"provider":0.3}')))
     assert run.delegate(budget, "Répartir", "budget")["status"] == "success"
     assert run.context("venue")["filters"]["max_budget"] == 2000
@@ -884,7 +887,7 @@ def test_limited_budget_allocation_and_selected_offer(monkeypatch):
 
 
 @pytest.mark.parametrize("budget", [
-    {}, {"venue": .41, "catering": .29, "provider": .3},
+    {}, {"venue": "0.4", "catering": .3, "provider": .3},
     {"venue": .4, "catering": .3, "provider": .4},
     {"venue": True, "catering": 0, "provider": 0},
     {"venue": float("nan"), "catering": 0, "provider": 0},
@@ -949,7 +952,7 @@ def test_no_match_is_terminal_and_never_exposes_fallback(monkeypatch):
     ("venue", {"city": "Namur", "max_budget": 1}),
     ("venue", {"event_type": "type_inconnu"}),
     ("provider", {"ids": []}),
-    ("catering", {"max_budget": 2000}),
+    ("catering", {"max_budget": 2000, "guests": 10000}),
     ("venue", {"guests": "beaucoup"}),
 ])
 def test_compact_search_diagnostics(category, filters):
@@ -991,8 +994,9 @@ def test_invalid_output_failure_cached_without_third_attempt(monkeypatch):
     chat = Mock(return_value=message("{}"))
     monkeypatch.setattr(agent_module, "chat", chat)
     assert run.delegate(planning, "Date", "planning")["status"] == "error"
-    assert run.delegate(planning, "Date encore", "planning")["status"] == "reused"
-    assert chat.call_count == 2 and run.event_data["results"]["planning"] is None
+    assert run.delegate(planning, "Date encore", "planning")["status"] == "error"
+    assert run.delegate(planning, "Troisième essai", "planning")["status"] == "reused"
+    assert chat.call_count == 4 and run.event_data["results"]["planning"] is None
 
 
 @pytest.mark.parametrize("selected", [{"id": 5, "kit_id": 1}, {"id": "005", "kit_id": True},
@@ -1063,7 +1067,8 @@ def test_delegation_limit_preserves_previous_success(monkeypatch):
     _, _, planning, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", Mock(return_value=message(encode(PLANNING))))
     assert run.delegate(planning, "Date", "planning")["status"] == "success"
-    assert run.delegate(decision, "Salle", "venue")["status"] == "limit"
+    outcome = run.delegate(decision, "Salle", "venue")
+    assert outcome["status"] == "error" and outcome["code"] == "limit"
     assert "19/12/2026 à 20:00" in run.summary("Limite") and run.counters["delegations"] == 1
 
 
@@ -1152,15 +1157,15 @@ def test_plan_approval_does_not_replace_draft_approval(monkeypatch):
 
 
 @pytest.mark.parametrize("pending", ["planning", "budget", "catering", "provider"])
-def test_plan_waits_for_all_declared_tasks_before_approval_and_writer(monkeypatch, pending):
+def test_partial_plan_still_requires_human_approval_before_writer(monkeypatch, pending):
     run = prepared({"document_kind": "email", **({"budget_total": 5000} if pending == "budget" else {})}, [pending, "documents"])
     _, writer, _, _ = create_all_agents()
-    approval = Mock()
+    approval = Mock(return_value={"approved": False})
     monkeypatch.setattr(tools, "ask_user", approval)
-    assert run.delegate(writer, "Email prématuré", "documents")["requires"] == pending
-    approval.assert_not_called()
+    assert run.delegate(writer, "Email partiel", "documents")["status"] == "refused"
+    approval.assert_called_once()
     agent_module.chat.assert_not_called()
-    assert run.event_data["workflow"]["plan_approval"] is None and not run.event_data["results"]["documents"]
+    assert run.event_data["workflow"]["plan_approval"]["approved"] is False and not run.event_data["results"]["documents"]
 
 
 @pytest.mark.parametrize("declare_scope", [True, False])
@@ -1597,14 +1602,15 @@ def test_temporary_json_error_is_bounded_but_not_a_permanent_result(monkeypatch)
     assert failed["status"] == "error" and failed["error_kind"] == "temporary_output"
     assert failed["retryable"] and run.event_data["results"]["venue"] is None
     repeated = run.delegate(decision, "Encore", "venue")
-    assert repeated["status"] == "reused" and repeated["outcome"] == "error"
-    assert repeated["error_kind"] == "temporary_output" and repeated["retryable"]
-    assert chat.call_count == 2
+    assert repeated["status"] == "error"
+    assert repeated["error_kind"] == "temporary_output" and not repeated["retryable"]
+    assert chat.call_count == 4
+    run = EventRun("Réessaie", event_data=run.event_data, interactive=True)
     chat.side_effect = select_first
     repaired = run.delegate(decision, "Choisir", "venue", requirements={"preferences": "Ambiance élégante"})
-    assert repaired["status"] == "success" and chat.call_count == 3
+    assert repaired["status"] == "success" and chat.call_count == 5
     assert run.delegate(decision, "Encore", "venue")["status"] == "reused"
-    assert chat.call_count == 3
+    assert chat.call_count == 5
 
 
 @pytest.mark.parametrize("second_reply", ["valid", "invalid", "interrupted", "tools"])
@@ -1704,16 +1710,20 @@ def test_birthday_venue_then_writer_then_human_approval_without_sending(monkeypa
 def test_email_cannot_invent_venue_when_selection_failed(monkeypatch):
     run = EventRun(BIRTHDAY_EMAIL)
     _, writer, _, decision = create_all_agents()
-    assert run.delegate(writer, "Email", "documents")["requires"] == "venue"
     result = run.delegate(decision, "Salle", "venue", requirements={"venue_filters": {"ids": []}})
     assert result["status"] == "no_match" and result["error_kind"] == "business_impossibility"
-    approval = Mock()
+    approval = Mock(return_value={"approved": True})
     monkeypatch.setattr(tools, "ask_user", approval)
-    assert run.delegate(writer, "Email", "documents")["status"] == "blocked"
+    draft = "Objet : Informations\nSalle et date à confirmer. Aucune réservation."
+    def write(messages, **kwargs):
+        assert json.loads(messages[1]["content"])["venue"] is None
+        return message(None, call("ask_user", message=draft))
+    monkeypatch.setattr(agent_module, "chat", write)
+    assert run.delegate(writer, "Email", "documents")["status"] == "success"
     assert run.delegate(writer, "Email", "documents")["status"] == "reused"
-    assert run.counters["llm_calls"] == 0 and not run.event_data["results"]["documents"]
-    assert "aucune salle sélectionnée" in run.summary("Sélection impossible")
-    approval.assert_not_called()
+    assert run.counters["llm_calls"] == 1
+    assert run.event_data["results"]["documents"][0]["content"] == draft
+    assert approval.call_count == 2
 
 
 def test_literal_city_case_and_negated_email_do_not_create_false_requirements():

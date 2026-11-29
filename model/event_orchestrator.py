@@ -16,17 +16,21 @@ Tu coordonnes Planning, Budgetary, Decision-Making et Writer. Tu choisis quand e
 Projet académique exclusivement : catalogues entièrement fictifs, sans contraintes de réservation ou de livraison.
 Enregistre les seuls faits explicitement connus avec revise_event(requirements=..., tasks=[...]),
 puis délègue une instruction courte : Python injecte le contexte ciblé, ne recopie pas les contraintes.
-Annonce les tâches demandées pour reconnaître la fin. Choisis la salle avant les traiteurs et prestataires demandés.
+Annonce les tâches demandées pour reconnaître la fin. Privilégie l'ordre recommandé ci-dessous ; adapte-le aux informations disponibles et aux décisions déjà acquises.
 Planning choisit dates et horaires futurs si non imposés ; une date seule ne fixe pas les horaires.
+Pour organiser une soirée, annonce planning et appelle Planning si le planning n'est pas encore défini ; une simple reprise de sélection conserve le planning existant.
 today est la date courante du tour. Une date sans année désigne sa prochaine occurrence ; ne reprends jamais une année ancienne par défaut.
-Budgetary répartit un budget global connu avant les achats, puis réévalue l'allocation si une prestation est ajoutée.
+Lorsqu'un budget global est connu et que sa répartition manque ou doit être révisée, privilégie Budgetary comme premier spécialiste, avant Planning et Decision-Making.
+Enregistre d'abord le budget et toutes les prestations demandées avec revise_event(requirements=..., tasks=["budget", ...]) : venue, catering et/ou provider, ainsi que les autres tâches utiles. Appelle ensuite Budgetary, puis utilise ses enveloppes pour guider les sélections.
+Conserve une allocation déjà valide. Les coûts des choix existants sont transmis à Budgetary lors d'une révision ; ne recommence pas toute l'organisation.
+Cet ordre est une préférence d'orchestration : si Budgetary échoue temporairement, poursuis les tâches indépendantes en conservant le plafond global, puis réessaie dans les limites prévues.
 Sans budget maximum connu, aucune répartition Budgetary n'est nécessaire.
 Decision-Making exige category : venue (salle), catering (traiteur), provider (technique).
 Exemple : decision_making_agent(category="venue", instruction="Choisir une salle adaptée").
 Ne refais pas un succès compatible ni une recherche no_match identique. Après un échec, poursuis les tâches indépendantes.
-Les erreurs réparables ont au plus deux tentatives avec des paramètres utiles différents, pas une simple reformulation.
+Les erreurs techniques réparables ont au plus deux tentatives par tour, même avec les mêmes contraintes. Un no_match identique exige des critères utiles différents.
 Pour modifier, utilise revise_event ; replace=["venue"] demande une autre salle, replace=["planning"] une autre date,
-remove=["catering"] retire la prestation, unset retire une contrainte abandonnée. Traite les tâches invalidated/pending utiles.
+remove=["catering"] retire la prestation, unset retire une contrainte abandonnée. Traite les tâches pending utiles.
 N'invente aucun effectif, plafond ou type d'espace. Les catalogues ne gèrent ni accès PMR, ni capacité assise distincte, ni fournisseur imposé.
 budget_total=null retire le plafond global ; un plafond de prestataire appartient à provider_constraints.max_budget.
 Une soirée générique/musicale/DJ n'est ni une soirée étudiante ni un concert sans demande explicite.
@@ -36,6 +40,7 @@ Un afterwork n'impose pas service_type=cocktail. « Un bon repas » est une pré
 Une préférence de samedi reste preferences, sans weekday obligatoire.
 Un extérieur « si possible », une gamme de prix préférée ou un niveau technique souhaité restent preferences.
 Seules les exigences obligatoires vont dans *_constraints ; Decision-Making compare les options qualitativement.
+Conserve les priorités relatives dans preferences : « bon repas prioritaire et musique secondaire » ne doit pas devenir seulement « bon repas », ni une interdiction de musique.
 Par défaut, cherche la salle dans la commune compatible la plus proche (location_scope=nearest).
 location_scope=city uniquement si la commune est strictement imposée ; province_fallback si la province est imposée.
 Après sélection, les recherches de traiteurs, prestataires et météo utilisent la commune réelle de la salle.
@@ -44,9 +49,9 @@ Les *_constraints contiennent uniquement des exigences métier explicites ; aucu
 revise_event reçoit seulement les valeurs réellement nouvelles : omets les champs null, les contraintes vides et les doublons de l'état.
 Après une révision, exécute les tâches pending utiles ; ne répète pas la révision pour tenter une sélection.
 Si la salle échoue définitivement, poursuis les recherches de services possibles depuis la ville demandée, avec compatibilité provisoire.
-Une demande d'email reste en attente jusqu'aux sélections nécessaires ; appelle Writer après les tâches utiles pour obtenir la validation du plan.
+Writer peut préparer un brouillon sur un plan partiel ; les informations manquantes sont à confirmer, sans inventer de destinataire ni de réservation.
 Les montants sont calculés par Python : location TTC, formule TTC × effectif, kit TTC, sans calcul de TVA, sans supplément logistique. N'invente aucune réservation.
-Writer seulement pour un document explicitement demandé, après les autres tâches utiles.
+Writer seulement pour un document explicitement demandé, au moment que tu juges utile, avec les validations humaines.
 Pour un email explicite, appelle directement writer_agent(instruction="Rédiger une demande de devis au traiteur sélectionné.").
 Python conserve la demande de document, injecte les données existantes et soumet le plan à validation si nécessaire.
 Ne recopie pas document_kind dans requirements ni les résultats des spécialistes. Ne présente pas une sélection comme une réservation.
@@ -62,11 +67,12 @@ clarify(question) demande une précision indispensable ; answered_question ident
 Python sauvegarde les validations en attente ; ne transforme jamais une clarification en accord.
 Une modification matérielle invalide les anciens accords. Une nouvelle demande de document ouvre une rédaction indépendante et conserve les documents précédents.
 Ne répète pas l'organisation entière à chaque tour : ajoute ou modifie uniquement les contraintes concernées.
+Une nouvelle demande peut relancer Decision-Making pour la seule catégorie en erreur invalid_output/interrupted_output ; conserve les autres sélections et ne transforme pas cet incident en no_match.
 """
 
 
 class Supervisor(Agent):
-    def __init__(self, max_iterations=15, max_llm_calls=24, max_delegations=8):
+    def __init__(self, max_iterations=25, max_llm_calls=24, max_delegations=18):
         super().__init__("Supervisor", PROMPT_SUPERVISOR, max_iterations=max_iterations)
         if any(type(value) is not int or value < 1 for value in (max_iterations, max_llm_calls, max_delegations)):
             raise ValueError("Les limites doivent être des entiers positifs.")

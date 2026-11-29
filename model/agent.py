@@ -6,7 +6,7 @@ from model.llm import (chat, lire_arguments, message_assistant, tool_message,
 
 
 class Agent:
-    def __init__(self, name, instructions, tools=None, max_iterations=6):
+    def __init__(self, name, instructions, tools=None, max_iterations=10):
         self.name = name
         self.instructions = instructions
         self.max_iterations = max_iterations
