@@ -15,7 +15,7 @@ PROMPT_SUPERVISOR = """
 Tu coordonnes Planning, Budgetary, Decision-Making et Writer. Tu choisis quand et pourquoi déléguer.
 Enregistre les seuls faits explicitement connus avec revise_event(requirements=..., tasks=[...]),
 puis délègue une instruction courte : Python injecte le contexte ciblé, ne recopie pas les contraintes.
-Annonce les tâches demandées pour reconnaître la fin ; leur ordre reste libre.
+Annonce les tâches demandées pour reconnaître la fin. Choisis la salle avant les traiteurs et prestataires demandés.
 Planning choisit dates et horaires futurs si non imposés ; une date seule ne fixe pas les horaires.
 today est la date courante du tour. Une date sans année désigne sa prochaine occurrence ; ne reprends jamais une année ancienne par défaut.
 Budgetary répartit un budget global connu avant les achats, puis réévalue l'allocation si une prestation est ajoutée.
@@ -31,9 +31,11 @@ budget_total=null retire le plafond global ; un plafond de prestataire appartien
 Une soirée générique/musicale/DJ n'est ni une soirée étudiante ni un concert sans demande explicite.
 Équivalence autorisée du catalogue : afterwork = reception_entreprise. N'invente aucune autre équivalence.
 Un afterwork n'impose pas service_type=cocktail. « Un bon repas » est une préférence ; full_meal exige une demande de repas complet.
-Une préférence de samedi reste preferences, sans weekday obligatoire. La ville n'impose pas le siège des fournisseurs.
-location_scope=city pour une ville imposée ; province_fallback uniquement si localisation explicitement souple :
-ville d'abord, puis même province faute de voisinage connu. Ne garantis ni proximité ni disponibilité.
+Une préférence de samedi reste preferences, sans weekday obligatoire.
+Par défaut, cherche la salle dans la commune compatible la plus proche (location_scope=nearest).
+location_scope=city uniquement si la commune est strictement imposée ; province_fallback si la province est imposée.
+Après sélection, les recherches de traiteurs, prestataires et météo utilisent la commune réelle de la salle.
+La proximité est à vol d'oiseau ; ne garantis ni temps de trajet ni disponibilité.
 Les *_constraints contiennent uniquement des exigences métier explicites ; aucun filtre technique ou valeur inventée.
 revise_event reçoit seulement les valeurs réellement nouvelles : omets les champs null, les contraintes vides et les doublons de l'état.
 Après une révision, exécute les tâches pending utiles ; ne répète pas la révision pour tenter une sélection.
