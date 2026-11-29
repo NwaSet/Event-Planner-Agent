@@ -36,8 +36,29 @@ def organized(monkeypatch):
     return run.event_data
 
 
+def test_nested_logged_call_no_longer_discards_email_request(organized):
+    run = EventRun("Génère le mail pour le traiteur.", event_data=organized, interactive=True)
+    supervisor = create_orchestrator()
+    supervisor._bind(run)
+    supervisor.fonctions["revise_event"](requirements={"document_kind": "email"}, tasks=["documents"])
+    assert run.event_data["tasks"]["documents"]["document"]["recipient"] == "catering"
+    assert run.document_requested() and "document_kind" not in run.event_data["requirements"]
 
 
+def test_logged_signature_and_nested_revision_register_request(organized):
+    run = EventRun("Génère le mail pour le traiteur.", event_data=organized, interactive=True)
+    supervisor = create_orchestrator()
+    supervisor._bind(run)
+    calls = json.loads((Path(__file__).parent / "fixtures" / "writer_d4d7b578.json").read_text(encoding="utf-8"))["calls"]
+    first = supervisor.fonctions[calls[0]["name"]](**calls[0]["arguments"])
+    assert first["status"] in ("updated", "unchanged")
+    supervisor.fonctions[calls[1]["name"]](**calls[1]["arguments"])
+    assert run.document_requested()
+    for logged in calls[3:]:
+        outcome = supervisor.fonctions[logged["name"]](**logged["arguments"])
+        assert outcome["status"] == "waiting"
+    assert run.event_data["workflow"]["pending_input"]["kind"] == "plan_approval"
+    assert run.counters["delegations"] == 0
 
 
 @pytest.mark.parametrize("approved", [True, False])
