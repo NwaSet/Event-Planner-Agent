@@ -4,68 +4,58 @@ from . import trace
 from .agent import Agent
 from .agents import create_all_agents
 from .agents.search import CATALOGS
-from .event_state import EventRun, TASKS, REQUIREMENT_PROPERTIES
+from .event_state import EventRun, TASKS, REQUIREMENT_PROPERTIES, encode
+from .llm import tool_schema, lire_arguments
+
+
+SUPERVISOR_REQUIREMENTS = {key: value for key, value in REQUIREMENT_PROPERTIES.items() if not key.endswith("_filters")}
 
 
 PROMPT_SUPERVISOR = """
-Tu coordonnes Planning, Budgetary, Decision-Making et Writer pour une demande indépendante.
-Délègue directement une instruction aux spécialistes utiles. Aucune configuration préalable.
-La demande originale leur est transmise automatiquement. Dès la première délégation,
-transmets toutes ses contraintes explicites pertinentes, notamment city, event_type,
-guests, budget_total et les contraintes obligatoires dans requirements.
-Tu peux joindre requirements avec seulement les contraintes explicites déjà connues
-(city, guests, budget_total, date, weekday, planning, rental_period, preferences,
-music_end, music_required, document_kind ou venue_filters/catering_filters/provider_filters).
-Ajoute les nouvelles contraintes au moment utile, sans recopier celles déjà enregistrées.
-preferences est une chaîne de texte décrivant les souhaits qualitatifs. Les contraintes
-obligatoires (type, capacité, budget, horaires, exclusions) vont dans leurs champs dédiés.
-Pour une soirée étudiante explicite, transmets event_type="soiree_etudiante" aux recherches.
-Pour une demande multiple, indique toutes les tasks dès la première délégation :
-cette liste facultative sert à reconnaître la fin, pas à imposer l'ordre des tâches.
-N'invente ni effectif ni plafond. budget_total=null signifie sans plafond connu/illimité.
-Une soirée générique n'est pas soiree_etudiante : ne crée pas ce filtre.
-Une soirée musicale, électronique ou avec DJ n'est pas automatiquement un concert.
-N'utilise event_type=concert que si un concert est explicitement demandé ; sinon utilise
-les contraintes musicales et rental_period=soiree, sans inventer une catégorie.
-Transmets guests et limit comme entiers, les budgets comme nombres, les booléens comme
-true/false et les identifiants comme chaînes exactes, avec leurs zéros initiaux.
-Transmets seulement les informations explicites, les préférences et les tâches utiles.
-Une ville d'événement ne signifie pas que les prestataires doivent y avoir leur siège.
-Ne prépare pas les filtres de recherche : Python les prépare lors des délégations.
-Par exemple planning_agent(demande="Propose une date", tasks=["planning","venue","catering","provider"]).
-Pour une soirée, rental_period=soiree est facultatif. Ne fabrique aucune valeur inconnue.
-Sans date imposée, omets date et planning ; laisse Planning choisir une date future.
-Pour un samedi sans date exacte, weekday=saturday ; ne calcule pas toi-même la date.
-Budgetary répartit seulement un budget connu ; ne le délègue pas sans plafond connu.
-Si un plafond est explicite, joins budget_total avant les sélections ; Budgetary le répartit.
-Python calcule tous les montants. Fournis seulement les données explicitement connues :
-catering_distance_km (aller-retour), provider_distance_km (kilomètres facturables par véhicule),
-provider_vehicles et provider_vat_rate (fraction, par exemple 0.20 pour un taux fourni de 20 %).
-N'invente jamais une distance, un taux de TVA ou un nombre de véhicules.
-Après un échec, continue les tâches indépendantes, même si Planning ou la salle a échoué.
-Un résultat validé est réutilisé. Une erreur retryable=true permet une correction si les
-paramètres structurés pertinents changent ; une reformulation de demande ne suffit pas.
-Deux tentatives au maximum par tâche. Ne réessaie jamais un refus du fournisseur.
-Si la date ET les horaires sont imposés, fournis planning et évite planning_agent.
-Si seule la date est imposée, fournis date et laisse Planning proposer les horaires.
-Python conserve les exigences et les résultats : ne les recopie pas.
-Choisis l'ordre selon les besoins : généralement planning, budget si limité, salle,
-puis traiteur et prestataire. Une délégation Decision-Making concerne exactement
-venue, catering OU provider. Python injecte les contraintes et les candidats compatibles.
-La date n'est pas indispensable pour recommander une salle : disponibilité à confirmer.
-Si tu recherches sans requirements, utilise l'outil de recherche du spécialiste pour
-appliquer les critères de la demande originale avant de choisir.
-Ne refais pas un choix qualitatif validé. Ne redélègue pas un succès ou un conflit
-sans information nouvelle. Explique les conflits obligatoires, sans les assouplir.
-Les montants HT et TTC ne doivent pas être additionnés comme un coût final garanti.
-Writer est réservé aux documents explicitement demandés ; une réponse simple n'en a pas besoin.
-Les emails sont des brouillons soumis à ask_user ; aucun envoi automatique.
-Une sélection de salle ET une demande de devis par email exigent tasks=["venue","documents"]
-et document_kind="email". Après sélection, délègue à Writer ; ne termine pas avant sa validation.
-Si la sélection échoue, explique le blocage de cet email sans inventer de destinataire.
-Quand les tâches sont terminées, donne une seule réponse finale concise en français,
-avec noms, dates, offres et réserves utiles. Les catalogues ne prouvent aucune disponibilité.
-Si une tâche échoue ou une limite est atteinte, présente les résultats partiels et les conflits.
+Tu coordonnes Planning, Budgetary, Decision-Making et Writer. Tu choisis quand et pourquoi déléguer.
+Enregistre les seuls faits explicitement connus avec revise_event(requirements=..., tasks=[...]),
+puis délègue une instruction courte : Python injecte le contexte ciblé, ne recopie pas les contraintes.
+Annonce les tâches demandées pour reconnaître la fin ; leur ordre reste libre.
+Planning choisit dates et horaires futurs si non imposés ; une date seule ne fixe pas les horaires.
+today est la date courante du tour. Une date sans année désigne sa prochaine occurrence ; ne reprends jamais une année ancienne par défaut.
+Budgetary répartit un budget global connu avant les achats, puis réévalue l'allocation si une prestation est ajoutée.
+Sans budget maximum connu, aucune répartition Budgetary n'est nécessaire.
+Decision-Making exige category : venue (salle), catering (traiteur), provider (technique).
+Exemple : decision_making_agent(category="venue", instruction="Choisir une salle adaptée").
+Ne refais pas un succès compatible ni une recherche no_match identique. Après un échec, poursuis les tâches indépendantes.
+Les erreurs réparables ont au plus deux tentatives avec des paramètres utiles différents, pas une simple reformulation.
+Pour modifier, utilise revise_event ; replace=["venue"] demande une autre salle, replace=["planning"] une autre date,
+remove=["catering"] retire la prestation, unset retire une contrainte abandonnée. Traite les tâches invalidated/pending utiles.
+N'invente aucun effectif, plafond, taux TVA, distance, véhicule, accessibilité ou type d'espace.
+budget_total=null retire le plafond global ; un plafond de prestataire appartient à provider_constraints.max_budget.
+Une soirée générique/musicale/DJ n'est ni une soirée étudiante ni un concert sans demande explicite.
+Équivalence autorisée du catalogue : afterwork = reception_entreprise. N'invente aucune autre équivalence.
+Un afterwork n'impose pas service_type=cocktail. « Un bon repas » est une préférence ; full_meal exige une demande de repas complet.
+Une préférence de samedi reste preferences, sans weekday obligatoire. La ville n'impose pas le siège des fournisseurs.
+location_scope=city pour une ville imposée ; province_fallback uniquement si localisation explicitement souple :
+ville d'abord, puis même province faute de voisinage connu. Ne garantis ni proximité ni disponibilité.
+Les *_constraints contiennent uniquement des exigences métier explicites ; aucun filtre technique ou valeur inventée.
+revise_event reçoit seulement les valeurs réellement nouvelles : omets les champs null, les contraintes vides et les doublons de l'état.
+Après une révision, exécute les tâches pending utiles ; ne répète pas la révision pour tenter une sélection.
+Si la salle échoue définitivement, poursuis les recherches de services possibles depuis la ville demandée, avec compatibilité provisoire.
+Une demande d'email reste en attente jusqu'aux sélections nécessaires ; appelle Writer après les tâches utiles pour obtenir la validation du plan.
+Les montants sont calculés par Python ; ne mélange pas HT, TTC et caution. N'invente aucune réservation.
+Writer seulement pour un document explicitement demandé, après les autres tâches utiles.
+Pour un email explicite, appelle directement writer_agent(instruction="Rédiger une demande de devis au traiteur sélectionné.").
+Python conserve la demande de document, injecte les données existantes et soumet le plan à validation si nécessaire.
+Ne recopie pas document_kind dans requirements ni les résultats des spécialistes. Ne présente pas une sélection comme une réservation.
+Si Writer attend une clarification ou une validation, rends la main ; ne répète pas cet appel.
+Un refus interdit la génération ; un accord du plan ne remplace pas la validation individuelle du brouillon.
+Aucun envoi automatique. Termine par une réponse française concise ; les résultats partiels et conflits restent visibles.
+"""
+
+CONVERSATION_INSTRUCTIONS = """
+current_request est le nouveau message. L'état courant prime sur l'historique conservé séparément.
+Réponds directement aux questions simples avec les décisions et montants fournis, sans redélégation.
+clarify(question) demande une précision indispensable ; answered_question identifie la question en cours.
+Python sauvegarde les validations en attente ; ne transforme jamais une clarification en accord.
+Une modification matérielle invalide les anciens accords. Une nouvelle demande de document ouvre une rédaction indépendante et conserve les documents précédents.
+Ne répète pas l'organisation entière à chaque tour : ajoute ou modifie uniquement les contraintes concernées.
 """
 
 
@@ -78,41 +68,138 @@ class Supervisor(Agent):
         self._bind(None)
 
     def _bind(self, run):
+        self._active_run = run
         budget, writer, planning, decision = create_all_agents()
         definitions = []
         for agent, name, task in ((budget, "budgetary_agent", "budget"), (writer, "writer_agent", "documents"),
                                   (planning, "planning_agent", "planning"), (decision, "decision_making_agent", None)):
-            properties = {
-                "demande": {"type": "string"},
-                "requirements": {"type": "object", "description": "Facultatif : contraintes explicites nouvelles seulement, sans champs vides.",
-                                 "properties": REQUIREMENT_PROPERTIES,
-                                 "additionalProperties": False},
-                "tasks": {"type": "array", "items": {"type": "string", "enum": list(TASKS)},
-                          "description": "Facultatif : tâches demandées, sans ordre imposé."},
-            }
+            properties = {"instruction": {"type": "string", "description": "Action ciblée, sans recopier l'état."}}
             if task is None:
-                properties["category"] = {"type": "string", "enum": list(CATALOGS)}
+                properties["category"] = {"type": "string", "enum": list(CATALOGS),
+                    "description": "Obligatoire : venue = salle ; catering = traiteur ; provider = prestataire technique. Une seule catégorie, jamais implicite."}
 
-            def handler(agent, demande, category=None, requirements=None, tasks=None, task=task):
-                return run.delegate(agent, demande, task or category, requirements=requirements, tasks=tasks)
+            def handler(agent, instruction=None, category=None, demande=None, requirements=None, tasks=None, task=task):
+                # Lecture des anciens appels simulés ; seul instruction est exposé au modèle.
+                instruction = instruction if instruction is not None else demande
+                if not isinstance(instruction, str) or not instruction.strip():
+                    return {"status": "error", "code": "invalid_arguments", "error": "instruction non vide obligatoire."}
+                if task is None and (not isinstance(category, str) or category not in CATALOGS):
+                    return {"status": "error", "code": "invalid_arguments",
+                            "error": "category est obligatoire : venue (salle), catering (traiteur), provider (prestataire). Aucune catégorie déduite."}
+                if run.interactive:
+                    if requirements is not None and not isinstance(requirements, dict):
+                        return {"status": "error", "code": "invalid_arguments", "error": "requirements doit être un objet JSON, pas une chaîne."}
+                    if task == "documents" and not run.document_requested():
+                        return {"status": "not_requested", "reason": "Aucun document demandé ; Writer non exécuté."}
+                    requirements = run.supervisor_requirements(requirements, category=category if task is None else None)
+                    if isinstance(tasks, list) and not run.document_requested():
+                        tasks = [value for value in tasks if value != "documents"] or None
+                return run.delegate(agent, instruction, task or category, requirements=requirements, tasks=tasks)
 
             definitions.append(agent.as_tool(name, f"Délègue {task or 'une sélection par catégorie'} ; contexte ajouté par Python.",
                                              handler=handler, properties=properties,
-                                             required=["demande"] + (["category"] if task is None else [])))
+                                             required=["instruction"] + (["category"] if task is None else [])))
+        if run is not None:
+            if run.interactive:
+                definitions.append((run.clarify, tool_schema("clarify", "Demander une précision indispensable et terminer ce tour.",
+                                                           {"question": {"type": "string"}}, requis=["question"])))
+            def revise(requirements=None, replace=None, remove=None, unset=None, tasks=None, document_kind=None):
+                # Compatibilité déterministe avec l'appel mal formé de la trace d4d7b578.
+                if document_kind is not None:
+                    if document_kind not in ("email", "synthesis"):
+                        raise ValueError("document_kind : email ou synthesis attendu.")
+                    requirements = {**(requirements or {}), "document_kind": document_kind}
+                if run.event_data["tasks"].get("documents", {}).get("document") and isinstance(replace, list):
+                    replace = [task for task in replace if task != "documents"]
+                if tasks is not None and (not isinstance(tasks, list) or not tasks or any(task not in TASKS for task in tasks)):
+                    raise ValueError("tasks : liste non vide de tâches connues attendue.")
+                effective = run.supervisor_requirements(requirements)
+                outcome = run.revise_event(requirements=effective,
+                                           replace=replace, remove=remove, unset=unset)
+                run.remember(tasks=tasks)
+                return {**outcome, "tasks": run.event_data["tasks"],
+                        "requirements": {key: run.event_data["requirements"].get(key) for key in effective or {}}}
+
+            definitions.append((revise, tool_schema("revise_event", "Modifier uniquement les contraintes/actions explicitement demandées ; conserver les choix encore valides.", {
+                "requirements": {"type": "object", "properties": SUPERVISOR_REQUIREMENTS, "additionalProperties": False},
+                "tasks": {"type": "array", "items": {"type": "string", "enum": list(TASKS)}},
+                "replace": {"type": "array", "items": {"type": "string", "enum": list(TASKS)}},
+                "remove": {"type": "array", "items": {"type": "string", "enum": ["venue", "catering", "provider", "documents"]}},
+                "unset": {"type": "array", "items": {"type": "string", "enum": list(REQUIREMENT_PROPERTIES)}},
+            }, requis=[])))
         self.fonctions = {schema["function"]["name"]: function for function, schema in definitions}
         self.schemas = [schema for _, schema in definitions]
 
-    def run(self, request):
-        run = EventRun(request, self.max_llm_calls, self.max_delegations)
+    def prepare_tool_batch(self, appels):
+        """Un succès du premier outil ne doit pas masquer les délégations suivantes du lot."""
+        run = self._active_run
+        if run is None or run.event_data["workflow"]["pending_input"]:
+            return
+        planned = []
+        declared = False
+        for appel in appels:
+            arguments = lire_arguments(appel)
+            if arguments.get("code") == "invalid_arguments":
+                continue
+            name = appel.function.name
+            if name == "clarify" and isinstance(arguments.get("question"), str) and arguments["question"].strip():
+                break  # Aucun travail annoncé après une question qui rend la main à l'utilisateur.
+            task = {"planning_agent": "planning", "budgetary_agent": "budget", "writer_agent": "documents"}.get(name)
+            if name == "decision_making_agent":
+                category = arguments.get("category")
+                if not isinstance(category, str) or category not in CATALOGS:
+                    continue
+                task = category
+            instruction = arguments.get("instruction", arguments.get("demande"))
+            if task is None or not isinstance(instruction, str) or not instruction.strip():
+                continue
+            if run.interactive and task == "documents" and not run.document_requested():
+                continue
+            requirements = arguments.get("requirements")
+            if requirements is not None and not isinstance(requirements, dict):
+                continue
+            tasks = arguments.get("tasks")
+            nested = (requirements or {}).get("tasks")
+            if nested is not None:
+                if not isinstance(nested, list) or not nested or any(value not in TASKS for value in nested):
+                    continue
+                if tasks is not None and (not isinstance(tasks, list) or any(value not in TASKS for value in tasks)
+                                          or set(tasks) != set(nested)):
+                    continue
+                tasks = nested
+            if tasks is not None and (not isinstance(tasks, list) or not tasks or any(value not in TASKS for value in tasks)):
+                continue
+            announced = tasks or []
+            if run.interactive and not run.document_requested():
+                announced = [value for value in announced if value != "documents"]
+            declared |= bool(announced)
+            planned.extend([task, *announced])
+        # Sans liste explicite, le Supervisor reste libre de poursuivre au tour ReAct suivant.
+        run.scope_declared |= declared
+        for task in planned:
+            run.event_data["tasks"].setdefault(task, {"status": "pending"})
+        run.reconcile_budget_task()
+
+    def run(self, request, *, event_data=None, messages=None, interactive=False):
+        self.event_details = {}
+        run = EventRun(request, self.max_llm_calls, self.max_delegations, event_data=event_data, interactive=interactive, messages=messages)
         self._bind(run)
+        self.instructions = PROMPT_SUPERVISOR + (CONVERSATION_INSTRUCTIONS if interactive else "")
         # Diagnostic du dernier run seulement ; remplacé intégralement à chaque demande.
         self.event_data, self.counters = run.event_data, run.counters
         try:
-            response = super().run(request, counters=run.counters,
-                                   completed=lambda: run.complete() and not run.can_repair(),
-                                   validate=run.validate_final, summary=run.summary)
-            self.last_status = "success" if run.successful() else "partial"
-            if not run.successful() or run.costs()["details"]:
+            handled = run.resolve_pending(request) if interactive else False
+            if run.resume_writer:
+                self.fonctions["writer_agent"](**run.resume_writer)
+            if handled:
+                response = run.turn_summary("Validation enregistrée.")
+            else:
+                response = super().run(encode(run.conversation_context(messages)) if interactive else request, counters=run.counters,
+                                       completed=lambda: run.complete() and not run.can_repair(),
+                                       validate=run.validate_final, summary=run.turn_summary if interactive else run.summary)
+            self.last_status = ("waiting" if self.event_data["workflow"]["pending_input"] else
+                                "success" if run.successful() or (interactive and run.direct_reply is not None) else "partial")
+            if not interactive and (not run.successful() or run.costs()["details"]):
                 response = run.summary(self.last_reason or "Certaines tâches n'ont pas abouti.")
             trace.tracer(self.name, "INFO", f"État : {self.last_status}", **run.counters)
             return response
@@ -120,6 +207,8 @@ class Supervisor(Agent):
             self.last_status = "partial"
             return run.summary(f"Exécution interrompue : {error}")
         finally:
+            # Le bilan affiché reste dans messages ; aucune fiche catalogue dupliquée.
+            self.event_details = {}
             # Libérer les catalogues et le registre capturés dans les délégations.
             self._bind(None)
 

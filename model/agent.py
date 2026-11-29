@@ -16,16 +16,17 @@ class Agent:
         # descriptions envoyées au modèle
         self.schemas = [schema for _, schema in tools]
 
-    def run(self, request, *, counters=None, validate=None, completed=None, summary=None, compact_output=False):
+    def run(self, request, *, counters=None, validate=None, completed=None, summary=None, compact_output=False,
+            completed_output=None):
         """Traite une demande et renvoie la réponse finale (texte)."""
         token = run_counters.set(counters) if counters is not None else None
         try:
-            return self._run(request, validate, completed, summary, compact_output)
+            return self._run(request, validate, completed, summary, compact_output, completed_output)
         finally:
             if token is not None:
                 run_counters.reset(token)
 
-    def _run(self, request, validate, completed, summary, compact_output):
+    def _run(self, request, validate, completed, summary, compact_output, completed_output):
         messages = [
             {"role": "system", "content": self.instructions},
             {"role": "user", "content": request},
@@ -99,6 +100,7 @@ class Agent:
             if message.content:
                 trace.think(self.name, message.content)
 
+            self.prepare_tool_batch(message.tool_calls)
             messages.append(message_assistant(message))
             progress = False
             for appel in message.tool_calls:
@@ -116,6 +118,14 @@ class Agent:
                     cache[key] = (appel.id, resultat)
                     observations.append({"tool": appel.function.name, "result": resultat})
                 messages.append(tool_message(appel, resultat))
+                if completed_output:
+                    # Un contenu validé par l'humain termine immédiatement la délégation.
+                    texte = completed_output()
+                    if texte is not None:
+                        self.last_status = "success"
+                        self.last_error_code = None
+                        trace.response(self.name, texte)
+                        return texte
                 if completed and completed():
                     # Répondre aux autres tool_call_id sans lancer de travail devenu inutile.
                     for skipped in message.tool_calls[message.tool_calls.index(appel) + 1:]:
@@ -159,6 +169,9 @@ class Agent:
                                     else "llm_error" if isinstance(error, ErreurLLM) else "invalid_output")
             return snapshot
 
+    def prepare_tool_batch(self, appels):
+        """Point d'extension avant un lot d'outils ; les agents ordinaires n'annoncent aucune tâche."""
+
     def execute_tool(self, appel):
         """Exécute l'outil demandé par le modèle et renvoie le résultat sous forme de texte."""
         nom_outil = appel.function.name
@@ -186,7 +199,11 @@ class Agent:
         Transforme cet agent en outil utilisable par un autre agent (pattern Supervisor).
         Renvoie un couple (fonction, schema), comme les autres outils.
         """
-        def delegate(demande, **kwargs):
+        def delegate(demande=None, *, instruction=None, **kwargs):
+            if instruction is not None:
+                if demande is not None and instruction != demande:
+                    raise ValueError("Instructions de délégation contradictoires.")
+                demande = instruction
             return handler(self, demande, **kwargs) if handler else self.run(demande)
 
         delegate.is_delegation = True
