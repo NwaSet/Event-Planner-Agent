@@ -87,6 +87,16 @@ def create_conversation(request):
             "messages": [{"role": "user", "content": request}], "event_data": {}, "event_details": {}}
 
 
+def _stored_version(target):
+    """updated_at du fichier existant ; None s'il est absent ou illisible (il sera remplacé)."""
+    try:
+        with target.open(encoding="utf-8") as stream:
+            value = json.load(stream).get("updated_at")
+        return value if isinstance(value, str) else None
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+
+
 def save_conversation(conversation, directory=None):
     """Écrire dans un fichier temporaire voisin puis remplacer atomiquement le JSON."""
     _validate(conversation)
@@ -95,6 +105,11 @@ def save_conversation(conversation, directory=None):
     temporary = None
     try:
         target = _path(saved["conversation_id"], directory)
+        if _stored_version(target) not in (None, conversation["updated_at"]):
+            # Verrouillage optimiste : une copie obsolète (autre fenêtre, autre onglet) ne doit
+            # pas effacer les tours enregistrés entre-temps.
+            raise ConversationError("La conversation a été modifiée ailleurs depuis son ouverture ; "
+                                    "rouvrez-la depuis l'historique avant de continuer.")
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=target.parent,
                                          prefix=".conversation-", suffix=".tmp", delete=False) as stream:

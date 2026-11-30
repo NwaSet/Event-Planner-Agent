@@ -3,6 +3,7 @@ import os
 import sys
 import time
 import uuid
+from collections import deque
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from model import trace as traces
+from model import usage as usages
 
 # --- Configuration ----------------------------------------------------------
 
@@ -23,10 +25,15 @@ load_dotenv(RACINE / ".env")
 BASE_URL = os.getenv("LLM_BASE_URL", "")
 API_KEY = os.getenv("LLM_API_KEY", "")
 MODELE = os.getenv("LLM_MODEL", "")
+# Tarifs indicatifs en dollars par million de tokens, pour chiffrer une demande comme si
+# le modèle était payant. Absents ou invalides : les tokens sont affichés sans coût.
+PRIX_ENTREE = usages.parse_price(os.getenv("LLM_PRICE_INPUT_PER_M"))
+PRIX_SORTIE = usages.parse_price(os.getenv("LLM_PRICE_OUTPUT_PER_M"))
 
 FICHIER_TRACES = RACINE / "data/logs/logs.jsonl"
-JOURNAL = []                                 # un dictionnaire par appel au modèle
+JOURNAL = deque(maxlen=1000)                 # derniers appels du processus, mémoire bornée
 ATTENTES_429 = [2, 5, 10, 20, 30, 60]        # secondes d'attente entre les essais si 429
+ATTENTES_5XX = [2]                           # une seule nouvelle tentative après une erreur serveur
 
 # Identifiant de la "demande utilisateur" en cours (pour calculer un coût par demande)
 demande_en_cours = uuid.uuid4().hex[:8]
@@ -44,7 +51,20 @@ class RunLimit(ErreurLLM):
     """Le budget global de la demande est épuisé."""
 
 
+def description_erreur(erreur, max_length=500):
+    """Message présentable : texte des erreurs applicatives, seulement le type sinon.
+
+    Les exceptions inattendues (fournisseur, bibliothèques) peuvent contenir des chemins
+    ou des réponses brutes : elles ne sont ni affichées, ni persistées, ni renvoyées au LLM.
+    """
+    if isinstance(erreur, (ErreurLLM, ValueError, TypeError, KeyError)):
+        return traces.clean_text(erreur, max_length)
+    return f"erreur interne ({type(erreur).__name__})"
+
+
 run_counters = ContextVar("run_counters", default=None)
+# Tokens cumulés de la demande en cours, tous agents confondus (voir model/usage.py).
+run_usage = ContextVar("run_usage", default=None)
 
 
 def count_llm_call():
@@ -118,9 +138,10 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
         parametres["tools"] = tools
         parametres["tool_choice"] = "auto"
 
-    for essai in range(len(ATTENTES_429) + 1):
+    essais_429 = erreurs_serveur = 0
+    while True:
         # Le premier essai est compté par Agent, les retries HTTP ici.
-        if essai:
+        if essais_429 or erreurs_serveur:
             count_llm_call()
         debut = time.time()
         try:
@@ -130,10 +151,11 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
             counters = run_counters.get()
             if counters is not None and counters["llm_calls"] >= counters["max_llm_calls"]:
                 raise RunLimit("Limite globale d'appels LLM atteinte.") from None
-            if essai == len(ATTENTES_429):
+            if essais_429 == len(ATTENTES_429):
                 raise ErreurLLM("Limite de débit (erreur 429) toujours atteinte après plusieurs essais.\n"
                                 "  Attendez une minute, ou changez de fournisseur dans le .env.")
-            attente = ATTENTES_429[essai]
+            attente = ATTENTES_429[essais_429]
+            essais_429 += 1
             traces.tracer(agent, "INFO", f"Erreur 429 (trop de requêtes) : nouvelle tentative dans {attente} s...")
             time.sleep(attente)
         except openai.AuthenticationError:
@@ -149,13 +171,26 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
         except openai.APIConnectionError:
             raise ErreurLLM(f"Impossible de joindre {BASE_URL}.\n"
                             "  Vérifiez votre connexion internet (ou, avec Ollama, que 'ollama serve' tourne).") from None
-        except openai.BadRequestError as e:
+        except openai.BadRequestError:
             # Une erreur sémantique ne se corrige pas en renvoyant la même requête.
-            raise ErreurLLM(f"Requête refusée par le fournisseur (erreur 400) :\n  {e}\n"
-                            "  Si le message parle de 'tools' : ce modèle ne sait pas appeler d'outils,\n"
-                            "  choisissez-en un autre dans le .env.") from None
+            # Le corps de la réponse n'est pas recopié : il peut contenir des détails techniques.
+            raise ErreurLLM("Requête refusée par le fournisseur (erreur 400).\n"
+                            "  Vérifiez que ce modèle sait appeler des outils (tools),\n"
+                            "  sinon choisissez-en un autre dans le .env.") from None
+        except openai.InternalServerError as erreur:
+            # Panne passagère du fournisseur : une seule nouvelle tentative, puis message neutre.
+            if erreurs_serveur == len(ATTENTES_5XX):
+                raise ErreurLLM(f"Erreur du fournisseur (erreur {erreur.status_code}) après une nouvelle tentative.") from None
+            attente = ATTENTES_5XX[erreurs_serveur]
+            erreurs_serveur += 1
+            traces.tracer(agent, "INFO", f"Erreur {erreur.status_code} du fournisseur : nouvelle tentative dans {attente} s...")
+            time.sleep(attente)
+        except openai.APIStatusError as erreur:
+            raise ErreurLLM(f"Erreur du fournisseur (erreur {erreur.status_code}).") from None
 
     duree = time.time() - debut
+    if not getattr(reponse, "choices", None):
+        raise ErreurLLM("Réponse du fournisseur sans contenu exploitable.")
     _enregistrer_usage(reponse, agent, duree)
     if reponse.choices[0].finish_reason == "length":
         raise SortieInterrompue("Réponse du modèle interrompue : length")
@@ -188,6 +223,9 @@ def _enregistrer_usage(reponse, agent, duree):
         "duree_s": round(duree, 2),
     }
     JOURNAL.append(entree)
+    courant = run_usage.get()
+    if courant is not None:
+        usages.add_call(courant, agent, entree["prompt_tokens"], entree["completion_tokens"], entree["modele_retourne"])
     try:
         with open(FICHIER_TRACES, "a", encoding="utf-8") as fichier:
             fichier.write(json.dumps(entree, ensure_ascii=False) + "\n")
@@ -257,13 +295,17 @@ def tool_message(appel, resultat):
 
 # --- Coûts ------------------------------------------------------------------
 
-def resume_couts(prix_input_par_million=0.10, prix_output_par_million=0.50): # prix d'open ai avec GPT-6 Luna
+def resume_couts(prix_input_par_million=None, prix_output_par_million=None):
     """
     Affiche les tokens consommés depuis le lancement du script, agent par agent,
-    et le coût estimé. Prix en dollars par million de tokens (par défaut : prix de
-    qwen3.8-27b chez Groq, à vérifier sur le site du fournisseur).
+    et le coût estimé. Prix en dollars par million de tokens ; par défaut ceux de
+    LLM_PRICE_INPUT_PER_M et LLM_PRICE_OUTPUT_PER_M (0 s'ils sont absents).
     Renvoie le coût total estimé.
     """
+    if prix_input_par_million is None:
+        prix_input_par_million = PRIX_ENTREE or 0
+    if prix_output_par_million is None:
+        prix_output_par_million = PRIX_SORTIE or 0
     par_agent = {}
     for entree in JOURNAL:
         stats = par_agent.setdefault(entree["agent"], {"appels": 0, "in": 0, "out": 0})

@@ -136,12 +136,19 @@ cp .env.example .env
 Open `.env` and configure your LLM provider:
 
 ```env
-LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_BASE_URL=https://openrouter.ai/api/v1
 LLM_API_KEY=your-api-key-here
-LLM_MODEL=qwen/qwen3.8-27b
+LLM_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
+OVERPASS_URL=https://overpass-api.de/api
+LLM_PRICE_INPUT_PER_M=0.20
+LLM_PRICE_OUTPUT_PER_M=0.80
 ```
 
-Make sure that the selected model is available from your LLM provider.
+Make sure that the selected model is available from your LLM provider and supports tool calls. Prefer an exact model identifier: a router such as `openrouter/free` may answer with a different model on every call, which makes runs and cost measurements impossible to compare.
+
+`OVERPASS_URL` is required to find the nearest compatible commune when the requested city has no match (`/interpreter` is added automatically); `OVERPASS_KEY` is optional.
+
+`LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are optional indicative prices in US dollars per million tokens (the values above are examples only). They estimate what each request would cost if the model were paid, without any payment or billing call. Without them, only token counts are shown.
 
 **Important:** Never commit your `.env` file or API keys to GitHub.
 
@@ -596,7 +603,20 @@ It records successful LLM usage and exposes runtime traces:
 - Total token consumption
 - Estimated API costs (using configurable prices, not billing data)
 
-Successful usage is stored in `data/logs/logs.jsonl`, including the returned model and finish reason. Per-run counters include all attempted LLM requests and rate-limit retries; the trace callback receives the final counters and status. Failed requests do not provide token usage, so the successful usage journal and attempt counter intentionally differ.
+Successful usage is stored in `data/logs/logs.jsonl`, including the returned model and finish reason. Per-run counters include all attempted LLM requests and rate-limit retries; the trace callback receives the final counters and status. Failed requests do not provide token usage, so the successful usage journal and attempt counter intentionally differ. The journal stays local: `data/logs/` is ignored by Git.
+
+### Tokens and estimated cost per request
+
+After each answer, the terminal shows a **"Consommation de la demande"** table: LLM calls, input tokens and output tokens per agent (Supervisor and specialists), with a total. When `LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are set, an estimated cost column is added. The same summary is saved with the assistant message (`messages[-1].usage`) in the conversation JSON file. A yes/no validation handled by Python shows no LLM call.
+
+The cost is an estimate computed as `input_tokens × input_price + output_tokens × output_price` (per million tokens), never a provider invoice. To price past requests again with other rates, for example to compare two models, use the journal:
+
+```bash
+python -m model.usage --input 0.20 --output 0.80
+python -m model.usage --input 0.20 --output 0.80 --demande 1a2b3c4d
+```
+
+Each request has an 8-character identifier (`demande`) in the journal. The report lists calls, tokens, cost and the models that actually answered.
 
 ### Purpose
 
@@ -637,9 +657,12 @@ The project is designed to use the following technologies:
 | Technology | Purpose |
 |---|---|
 | Python | Main programming language |
-| llm API | LLM inference |
-| JSON | Fictional venue and provider datasets |
+| OpenAI Python SDK (`openai`) | Chat Completions client, OpenAI-compatible providers |
+| OpenRouter (or any compatible endpoint) | LLM inference, model set by `LLM_MODEL` |
+| Rich | Terminal interface and live agent traces |
+| JSON | Fictional venue and provider datasets, saved conversations, LLM journal |
 | Open-Meteo | Weather information |
+| Overpass (OpenStreetMap) | Commune coordinates for the nearest compatible location |
 | Python virtual environment | Dependency isolation |
 | Git / GitHub | Version control and collaboration |
 

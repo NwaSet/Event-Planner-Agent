@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from dao.conversation_dao import ConversationError, create_conversation, save_conversation
+from model.trace import clean_text
 
 
 def _create_orchestrator(*, require_configuration=True):
@@ -60,10 +61,15 @@ def _run_turn(conversation, request, directory, orchestrator_factory):
         response = "Exécution interrompue. Les décisions déjà enregistrées sont conservées."
     except Exception as error:
         conversation["status"] = "error"
-        # Les exceptions de fournisseur peuvent contenir des données techniques sensibles.
-        response = (str(error) if isinstance(error, ConversationError) else
-                    f"Exécution interrompue ({type(error).__name__}). Les décisions déjà enregistrées sont conservées.")
-    conversation["messages"].append({"role": "assistant", "content": response})
+        # Les exceptions de fournisseur peuvent contenir des données techniques sensibles ;
+        # seules les erreurs prévues pour l'utilisateur (user_message) sont affichées telles quelles.
+        explained = str(error) if isinstance(error, ConversationError) else getattr(error, "user_message", None)
+        response = explained or f"Exécution interrompue ({type(error).__name__}). Les décisions déjà enregistrées sont conservées."
+    message = {"role": "assistant", "content": clean_text(response)}
+    usage = getattr(orchestrator, "last_usage", None)
+    if isinstance(usage, dict):
+        message["usage"] = deepcopy(usage)  # tokens et coût estimé de ce tour, conservés avec la réponse
+    conversation["messages"].append(message)
     if orchestrator is not None:
         conversation["event_data"] = deepcopy(getattr(orchestrator, "event_data", conversation["event_data"]))
         conversation["event_details"] = deepcopy(getattr(orchestrator, "event_details", conversation.get("event_details", {})))
