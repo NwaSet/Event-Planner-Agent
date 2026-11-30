@@ -209,11 +209,12 @@ def usage_cost(usage):
 
 
 def usage_rows(usage):
-    """Détail par agent pour un petit tableau ; colonne de coût seulement si le total est chiffré."""
+    """Détail par agent (noms affichés comme dans le fil) ; colonne de coût seulement si le total est chiffré."""
     priced = usage["total"].get("cost") is not None
     rows = []
     for agent, stats in (usage.get("agents") or {}).items():
-        row = dict(zip(USAGE_COLUMNS, (agent, int(stats.get("calls") or 0), int(stats.get("prompt_tokens") or 0),
+        # Le journal garde les noms internes (« planning agent ») ; on affiche « Planning Agent ».
+        row = dict(zip(USAGE_COLUMNS, (AGENT_LABELS.get(agent, agent), int(stats.get("calls") or 0), int(stats.get("prompt_tokens") or 0),
                                        int(stats.get("completion_tokens") or 0))))
         if priced:
             row[COST_COLUMN] = stats.get("cost")

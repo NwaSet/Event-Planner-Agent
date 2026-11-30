@@ -481,7 +481,7 @@ def make_usage(demande="1a2b3c4d", cost=0.0031):
     """Forme sauvegardée par le contrôleur dans messages[i]["usage"] (model.usage.summarize)."""
     agents = {"Supervisor": {"calls": 3, "prompt_tokens": 12000, "completion_tokens": 900,
                              "cost": None if cost is None else 0.0021},
-              "Planning Agent": {"calls": 1, "prompt_tokens": 3000, "completion_tokens": 400,
+              "planning agent": {"calls": 1, "prompt_tokens": 3000, "completion_tokens": 400,
                                  "cost": None if cost is None else 0.0010}}
     return {"demande": demande, "agents": agents,
             "total": {"calls": 4, "prompt_tokens": 15000, "completion_tokens": 1300, "total_tokens": 16300, "cost": cost},
@@ -501,6 +501,7 @@ def test_usage_helpers_read_saved_values_only():
     assert view.usage_rows(usage)[0] == {"Agent": "Supervisor", "Appels": 3, "Tokens entrée": 12000,
                                          "Tokens sortie": 900, "Coût estimé (USD)": 0.0021}
     assert "Coût estimé (USD)" not in view.usage_rows(make_usage(cost=None))[0]
+    assert view.usage_rows(usage)[1]["Agent"] == "Planning Agent"  # nom interne du journal -> nom affiché
 
 
 def test_conversation_usage_sums_saved_usages_and_never_underestimates_cost():
