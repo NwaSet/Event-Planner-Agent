@@ -12,6 +12,7 @@
   - [D) Install requirements](#d-install-requirements)
   - [E) Create the .env file](#e-create-the-env-file)
 - [2. Run the Application](#2-run-the-application)
+  - [Streamlit interface](#streamlit-interface)
   - [Example request](#example-request)
   - [Expected output](#expected-output)
 - [3. Project Architecture](#3-project-architecture)
@@ -185,6 +186,25 @@ Vous > oui
 Vous > Finalement nous serons 150.
 Vous > Quitter
 ```
+
+### Streamlit interface
+
+A graphical chat view is available on top of the same controller, orchestrator and JSON conversations:
+
+```bash
+streamlit run streamlit_app.py
+```
+
+(`.\.venv\Scripts\streamlit.exe run streamlit_app.py` on Windows if the virtual environment is not activated.) The browser opens on `http://localhost:8501`.
+
+- **Left panel (native sidebar, ~420 px, resizable, lightly tinted via `.streamlit/config.toml`):** project name, **Nouvelle conversation**, and every saved conversation, most recently modified first (hover shows date and status). The active conversation is highlighted.
+- **Main area:** the whole remaining width is the conversation (title, status, messages). The input field *Décris ton événement ou pose une question…* is pinned at the bottom, over the text, with a **+** button on its left for the technical details.
+- While a turn runs, a status box shows each agent separately, one line per real step emitted by `model.trace`: a colored badge for the agent (Supervisor in violet, Planning blue, Budgetary green, Decision-Making orange, Writer red) followed by what it is doing (delegation, catalogue consulted, date computed, draft submitted…). The steps of the last exchange stay available in a collapsed box above the answer.
+- The **⋯** button on the right of each conversation in the left panel renames it or deletes it (confirmation required). Both operations go through `rename_conversation` / `delete_conversation` in `dao/conversation_dao.py` and never call a model.
+- Clarification questions are answered in the input field. Plan and email approvals show **Approuver** / **Refuser** buttons, which send exactly the `oui` / `non` messages used in the terminal; a requested modification is typed in the input field. Nothing is approved without a click and no email is ever sent.
+- The **+** button left of the input opens the technical details: truncated traces of the last exchange and the saved event state.
+
+Opening a conversation never calls a model; the active conversation is kept in the URL (`?c=<id>`) so a browser reload reopens it. Input is disabled while a turn runs, which prevents duplicate submissions. Conversations created in Streamlit can be continued in the terminal and vice versa.
 
 ### Example request
 
@@ -529,7 +549,9 @@ The existing positional calls `Agent.run(request)` and `Agent.as_tool(name, desc
 
 ## 8. Streaming and User Interface
 
-**File:** `view/view.py`
+**Files:** `view/view.py` (Rich terminal), `view/streamlit_view.py` and `streamlit_app.py` (Streamlit)
+
+Both views call `controller/event_controller.py` (`run_conversation`, `continue_conversation`) and the read functions of `dao/conversation_dao.py`. The Streamlit view contains no business rule: it neither selects services, nor computes amounts, nor builds prompts. Progress comes from the `trace.define_listenner` hook; the interactive orchestrator never blocks on `input()`, because pending questions and approvals are stored in `event_data.workflow.pending_input` and resolved on the next message.
 
 The application is designed to display agent execution progressively through streaming.
 
@@ -657,6 +679,7 @@ Current design limitations include:
 - Event costs are estimates and must be verified.
 - Reservations and email sending are not automated.
 - Human validation is required before finalizing email drafts.
+- The Streamlit view runs each turn synchronously and serialises turns across browser tabs (the tracer and LLM counters are module-level). Closing or reloading the page during a turn leaves the conversation saved as *Non finalisée*; sending a new message resumes it.
 
 The catalogue cannot confirm availability. All catalogue prices are fictitious final TTC prices, with no travel or VAT supplement. Totals use the selected venue tariff, meal headcount and technical kit price. Unsupported constraints and the interpretation of natural language still rely on the Supervisor; qualitative selection remains an LLM task.
 
@@ -676,7 +699,7 @@ Tests block network access and mock LLM/API responses. They cover direct delegat
 
 This project is being developed as part of an academic course on AI agents and multi-agent orchestration.
 
-Conversations can be continued, reopened and revised through the Rich terminal while keeping the five AI agents, ReAct, `as_tool()` and the existing JSON DAO. Regression tests simulate the twenty requested conversation scenarios with network access blocked. Actual model interpretation, qualitative choices, token consumption and the full interactive journey with a real LLM still require a separate real-provider trial; these changes were tested without paid calls. Multiple simultaneously active email drafts and Streamlit remain outside this implementation.
+Conversations can be continued, reopened and revised through the Rich terminal while keeping the five AI agents, ReAct, `as_tool()` and the existing JSON DAO. Regression tests simulate the twenty requested conversation scenarios with network access blocked. Actual model interpretation, qualitative choices, token consumption and the full interactive journey with a real LLM still require a separate real-provider trial; these changes were tested without paid calls. A Streamlit chat view (`streamlit run streamlit_app.py`) reuses the same controller and conversations. Multiple simultaneously active email drafts remain outside this implementation.
 
 ---
 

@@ -1,0 +1,11 @@
+# Thème de l'interface Streamlit : seule la barre latérale (conversations) est
+# légèrement teintée pour la distinguer de la zone de discussion.
+# Les sections light/dark conservent le choix clair/sombre de l'utilisateur.
+
+[theme.light.sidebar]
+backgroundColor = "#F1F3F6"
+secondaryBackgroundColor = "#E4E8EE"
+
+[theme.dark.sidebar]
+backgroundColor = "#1A1D23"
+secondaryBackgroundColor = "#252A32"

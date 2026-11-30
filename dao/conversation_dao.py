@@ -134,6 +134,32 @@ def load_conversation(conversation_id, directory=None):
     return conversation
 
 
+def _short_title(title):
+    if not isinstance(title, str) or not title.strip():
+        raise ConversationError("Le titre doit être un texte non vide.")
+    title = " ".join(title.split())
+    return title if len(title) <= 80 else title[:77] + "..."
+
+
+def rename_conversation(conversation_id, title, directory=None):
+    """Changer uniquement le titre ; messages et état restent identiques."""
+    conversation = load_conversation(conversation_id, directory)
+    conversation["title"] = _short_title(title)
+    save_conversation(conversation, directory)
+    return conversation
+
+
+def delete_conversation(conversation_id, directory=None):
+    """Supprimer définitivement le fichier JSON d'une conversation."""
+    target = _path(conversation_id, directory)
+    try:
+        target.unlink()
+    except FileNotFoundError as error:
+        raise ConversationError("Conversation introuvable.") from error
+    except OSError as error:
+        raise ConversationError("Impossible de supprimer la conversation.") from error
+
+
 def list_conversations(directory=None):
     """Métadonnées triées par création décroissante et diagnostics des fichiers illisibles."""
     root = Path(directory) if directory is not None else CONVERSATIONS_DIR
