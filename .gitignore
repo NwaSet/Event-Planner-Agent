@@ -2,6 +2,9 @@
 # Conversations locales personnelles (y compris fichiers temporaires atomiques).
 data/conversations/*
 !data/conversations/.gitkeep
+# Journal local des appels LLM (réponses complètes, tokens) : jamais publié.
+data/logs/*
+!data/logs/.gitkeep
 
 __pycache__/
 *.py[codz]

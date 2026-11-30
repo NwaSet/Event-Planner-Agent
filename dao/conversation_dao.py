@@ -87,6 +87,16 @@ def create_conversation(request):
             "messages": [{"role": "user", "content": request}], "event_data": {}, "event_details": {}}
 
 
+def _stored_version(target):
+    """updated_at du fichier existant ; None s'il est absent ou illisible (il sera remplacé)."""
+    try:
+        with target.open(encoding="utf-8") as stream:
+            value = json.load(stream).get("updated_at")
+        return value if isinstance(value, str) else None
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+
+
 def save_conversation(conversation, directory=None):
     """Écrire dans un fichier temporaire voisin puis remplacer atomiquement le JSON."""
     _validate(conversation)
@@ -95,6 +105,11 @@ def save_conversation(conversation, directory=None):
     temporary = None
     try:
         target = _path(saved["conversation_id"], directory)
+        if _stored_version(target) not in (None, conversation["updated_at"]):
+            # Verrouillage optimiste : une copie obsolète (autre fenêtre, autre onglet) ne doit
+            # pas effacer les tours enregistrés entre-temps.
+            raise ConversationError("La conversation a été modifiée ailleurs depuis son ouverture ; "
+                                    "rouvrez-la depuis l'historique avant de continuer.")
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=target.parent,
                                          prefix=".conversation-", suffix=".tmp", delete=False) as stream:
@@ -132,6 +147,32 @@ def load_conversation(conversation_id, directory=None):
     if conversation["conversation_id"] != conversation_id:
         raise ConversationError("L'identifiant du fichier ne correspond pas à la conversation.")
     return conversation
+
+
+def _short_title(title):
+    if not isinstance(title, str) or not title.strip():
+        raise ConversationError("Le titre doit être un texte non vide.")
+    title = " ".join(title.split())
+    return title if len(title) <= 80 else title[:77] + "..."
+
+
+def rename_conversation(conversation_id, title, directory=None):
+    """Changer uniquement le titre ; messages et état restent identiques."""
+    conversation = load_conversation(conversation_id, directory)
+    conversation["title"] = _short_title(title)
+    save_conversation(conversation, directory)
+    return conversation
+
+
+def delete_conversation(conversation_id, directory=None):
+    """Supprimer définitivement le fichier JSON d'une conversation."""
+    target = _path(conversation_id, directory)
+    try:
+        target.unlink()
+    except FileNotFoundError as error:
+        raise ConversationError("Conversation introuvable.") from error
+    except OSError as error:
+        raise ConversationError("Impossible de supprimer la conversation.") from error
 
 
 def list_conversations(directory=None):

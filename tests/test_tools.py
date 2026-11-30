@@ -380,7 +380,9 @@ def test_agent_tool_execution_and_errors():
     agent = Agent("test", "test", [(tools.get_venues, tools.SCHEMA_VENUES)])
     result = json.loads(agent.execute_tool(call("get_venues", '{"city": "Namur"}')))
     assert result and all(r["lieux"]["commune"] == "Namur" for r in result)
-    assert json.loads(agent.execute_tool(call("get_venues", '{"unexpected": 1}')))["code"] == "tool_execution_error"
+    # Un paramètre absent du schéma est refusé avant l'exécution (aucun paramètre caché).
+    rejected = json.loads(agent.execute_tool(call("get_venues", '{"unexpected": 1}')))
+    assert rejected["code"] == "invalid_arguments" and "unexpected" in rejected["error"]
     assert json.loads(agent.execute_tool(call("missing", '{}')))["code"] == "unknown_tool"
 
 

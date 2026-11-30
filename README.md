@@ -12,6 +12,7 @@
   - [D) Install requirements](#d-install-requirements)
   - [E) Create the .env file](#e-create-the-env-file)
 - [2. Run the Application](#2-run-the-application)
+  - [Streamlit interface](#streamlit-interface)
   - [Example request](#example-request)
   - [Expected output](#expected-output)
 - [3. Project Architecture](#3-project-architecture)
@@ -136,12 +137,19 @@ cp .env.example .env
 Open `.env` and configure your LLM provider:
 
 ```env
-LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_BASE_URL=https://openrouter.ai/api/v1
 LLM_API_KEY=your-api-key-here
-LLM_MODEL=qwen/qwen3.8-27b
+LLM_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
+OVERPASS_URL=https://overpass-api.de/api
+LLM_PRICE_INPUT_PER_M=0.20
+LLM_PRICE_OUTPUT_PER_M=0.80
 ```
 
-Make sure that the selected model is available from your LLM provider.
+Make sure that the selected model is available from your LLM provider and supports tool calls. Prefer an exact model identifier: a router such as `openrouter/free` may answer with a different model on every call, which makes runs and cost measurements impossible to compare.
+
+`OVERPASS_URL` is required to find the nearest compatible commune when the requested city has no match (`/interpreter` is added automatically); `OVERPASS_KEY` is optional.
+
+`LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are optional indicative prices in US dollars per million tokens (the values above are examples only). They estimate what each request would cost if the model were paid, without any payment or billing call. Without them, only token counts are shown.
 
 **Important:** Never commit your `.env` file or API keys to GitHub.
 
@@ -185,6 +193,28 @@ Vous > oui
 Vous > Finalement nous serons 150.
 Vous > Quitter
 ```
+
+### Streamlit interface
+
+A graphical chat view is available on top of the same controller, orchestrator and JSON conversations:
+
+```bash
+streamlit run streamlit_app.py
+```
+
+(`.\.venv\Scripts\streamlit.exe run streamlit_app.py` on Windows if the virtual environment is not activated.) The browser opens on `http://localhost:8501`.
+
+- **Left panel (native sidebar, ~420 px, resizable, lightly tinted via `.streamlit/config.toml`):** project name, **Nouvelle conversation**, and every saved conversation, most recently modified first (hover shows date and status). The active conversation is highlighted.
+- **Banner:** `assets/banniere.png` fills the top of the left panel edge to edge (it follows the panel width), above the project name and **Nouvelle conversation**.
+- **Logo:** `assets/logo.png` is shown in a round violet badge above *Organiser votre événement*, and the same round logo is the orchestrator's (Supervisor) avatar in the conversation; the other agents keep their own icons.
+- **New conversation:** the input field is centered on the page under the title *Organiser votre événement* and clickable examples (evening in Namur, birthday in Liège, afterwork in Mons, conference in Wavre). Clicking an example sends it as the first message.
+- **Main area:** the whole remaining width is the conversation (title, status, messages). The input field *Décris ton événement ou pose une question…* is pinned at the bottom, over the text, with a **+** button on its left for the technical details.
+- While a turn runs, the agents' exchange is shown as a conversation: each agent speaks in its own bubble with its own icon and colored name (Supervisor violet/hub, Planning blue/calendar, Budgetary green/savings, Decision-Making orange/storefront, Writer red/edit), followed by what it is doing. For example, the Supervisor delegates to Planning, then Planning receives its mission, computes a date and returns its result. Each line comes from a real `model.trace` event. When the turn ends, the whole exchange collapses into one line (`Organisation terminée en 12 s · 3 agents · 11 étapes`), with the final answer below it; clicking that line reopens the full exchange.
+- The **⋯** button on the right of each conversation in the left panel renames it or deletes it (confirmation required). Both operations go through `rename_conversation` / `delete_conversation` in `dao/conversation_dao.py` and never call a model.
+- Clarification questions are answered in the input field. Plan and email approvals show **Approuver** / **Refuser** buttons, which send exactly the `oui` / `non` messages used in the terminal; a requested modification is typed in the input field. Nothing is approved without a click and no email is ever sent.
+- The **+** button left of the input opens the technical details: truncated traces of the last exchange and the saved event state.
+
+Opening a conversation never calls a model; the active conversation is kept in the URL (`?c=<id>`) so a browser reload reopens it. Input is disabled while a turn runs, which prevents duplicate submissions. Conversations created in Streamlit can be continued in the terminal and vice versa.
 
 ### Example request
 
@@ -529,7 +559,9 @@ The existing positional calls `Agent.run(request)` and `Agent.as_tool(name, desc
 
 ## 8. Streaming and User Interface
 
-**File:** `view/view.py`
+**Files:** `view/view.py` (Rich terminal), `view/streamlit_view.py` and `streamlit_app.py` (Streamlit)
+
+Both views call `controller/event_controller.py` (`run_conversation`, `continue_conversation`) and the read functions of `dao/conversation_dao.py`. The Streamlit view contains no business rule: it neither selects services, nor computes amounts, nor builds prompts. Progress comes from the `trace.define_listenner` hook; the interactive orchestrator never blocks on `input()`, because pending questions and approvals are stored in `event_data.workflow.pending_input` and resolved on the next message.
 
 The application is designed to display agent execution progressively through streaming.
 
@@ -596,7 +628,20 @@ It records successful LLM usage and exposes runtime traces:
 - Total token consumption
 - Estimated API costs (using configurable prices, not billing data)
 
-Successful usage is stored in `data/logs/logs.jsonl`, including the returned model and finish reason. Per-run counters include all attempted LLM requests and rate-limit retries; the trace callback receives the final counters and status. Failed requests do not provide token usage, so the successful usage journal and attempt counter intentionally differ.
+Successful usage is stored in `data/logs/logs.jsonl`, including the returned model and finish reason. Per-run counters include all attempted LLM requests and rate-limit retries; the trace callback receives the final counters and status. Failed requests do not provide token usage, so the successful usage journal and attempt counter intentionally differ. The journal stays local: `data/logs/` is ignored by Git.
+
+### Tokens and estimated cost per request
+
+After each answer, the terminal shows a **"Consommation de la demande"** table: LLM calls, input tokens and output tokens per agent (Supervisor and specialists), with a total. When `LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are set, an estimated cost column is added. The same summary is saved with the assistant message (`messages[-1].usage`) in the conversation JSON file. A yes/no validation handled by Python shows no LLM call.
+
+The cost is an estimate computed as `input_tokens × input_price + output_tokens × output_price` (per million tokens), never a provider invoice. To price past requests again with other rates, for example to compare two models, use the journal:
+
+```bash
+python -m model.usage --input 0.20 --output 0.80
+python -m model.usage --input 0.20 --output 0.80 --demande 1a2b3c4d
+```
+
+Each request has an 8-character identifier (`demande`) in the journal. The report lists calls, tokens, cost and the models that actually answered.
 
 ### Purpose
 
@@ -637,9 +682,12 @@ The project is designed to use the following technologies:
 | Technology | Purpose |
 |---|---|
 | Python | Main programming language |
-| llm API | LLM inference |
-| JSON | Fictional venue and provider datasets |
+| OpenAI Python SDK (`openai`) | Chat Completions client, OpenAI-compatible providers |
+| OpenRouter (or any compatible endpoint) | LLM inference, model set by `LLM_MODEL` |
+| Rich | Terminal interface and live agent traces |
+| JSON | Fictional venue and provider datasets, saved conversations, LLM journal |
 | Open-Meteo | Weather information |
+| Overpass (OpenStreetMap) | Commune coordinates for the nearest compatible location |
 | Python virtual environment | Dependency isolation |
 | Git / GitHub | Version control and collaboration |
 
@@ -657,6 +705,7 @@ Current design limitations include:
 - Event costs are estimates and must be verified.
 - Reservations and email sending are not automated.
 - Human validation is required before finalizing email drafts.
+- The Streamlit view runs each turn synchronously and serialises turns across browser tabs (the tracer and LLM counters are module-level). Closing or reloading the page during a turn leaves the conversation saved as *Non finalisée*; sending a new message resumes it.
 
 The catalogue cannot confirm availability. All catalogue prices are fictitious final TTC prices, with no travel or VAT supplement. Totals use the selected venue tariff, meal headcount and technical kit price. Unsupported constraints and the interpretation of natural language still rely on the Supervisor; qualitative selection remains an LLM task.
 
@@ -676,7 +725,7 @@ Tests block network access and mock LLM/API responses. They cover direct delegat
 
 This project is being developed as part of an academic course on AI agents and multi-agent orchestration.
 
-Conversations can be continued, reopened and revised through the Rich terminal while keeping the five AI agents, ReAct, `as_tool()` and the existing JSON DAO. Regression tests simulate the twenty requested conversation scenarios with network access blocked. Actual model interpretation, qualitative choices, token consumption and the full interactive journey with a real LLM still require a separate real-provider trial; these changes were tested without paid calls. Multiple simultaneously active email drafts and Streamlit remain outside this implementation.
+Conversations can be continued, reopened and revised through the Rich terminal while keeping the five AI agents, ReAct, `as_tool()` and the existing JSON DAO. Regression tests simulate the twenty requested conversation scenarios with network access blocked. Actual model interpretation, qualitative choices, token consumption and the full interactive journey with a real LLM still require a separate real-provider trial; these changes were tested without paid calls. A Streamlit chat view (`streamlit run streamlit_app.py`) reuses the same controller and conversations. Multiple simultaneously active email drafts remain outside this implementation.
 
 ---
 

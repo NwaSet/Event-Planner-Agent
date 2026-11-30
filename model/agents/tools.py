@@ -284,7 +284,7 @@ def ask_user(message: str) -> dict:
         if not isinstance(message, str) or not message.strip():
             LOGGER.warning("Validation refusée : message vide ou invalide")
             return {"approved": False}
-        trace.console.print(message, markup=False, highlight=False)
+        trace.console.print(trace.clean_text(message), markup=False, highlight=False)
         while True:
             answer = trace.console.input("Validez-vous ce contenu ? (oui/non) : ").strip().casefold()
             if answer in ("oui", "o", "yes", "y"):

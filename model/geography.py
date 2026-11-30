@@ -8,6 +8,7 @@ import requests
 
 from dotenv import load_dotenv
 from functools import lru_cache
+from pathlib import Path
 from math import radians, sin, cos, asin, sqrt, isfinite
 from urllib.parse import urlsplit, urlunsplit
 
@@ -15,7 +16,8 @@ from data.cities.caterers import CITIES as CATERER_CITIES
 from data.cities.providers import CITIES as PROVIDER_CITIES
 from data.cities.venues import CITIES as VENUE_CITIES
 
-load_dotenv()
+# Même fichier que model/llm.py, quel que soit le dossier de lancement.
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
 CITIES = {
