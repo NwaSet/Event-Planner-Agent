@@ -54,7 +54,7 @@ def provider_response(content="Réponse directe.", prompt_tokens=100, completion
 def fake_client(monkeypatch, responses):
     client = Mock()
     client.chat.completions.create.side_effect = responses
-    monkeypatch.setattr(llm, "client", lambda: client)
+    monkeypatch.setattr(llm, "client", lambda *_: client)
     return client
 
 

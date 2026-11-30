@@ -55,12 +55,12 @@ def isolated(monkeypatch, tmp_path):
 @pytest.mark.parametrize("with_tools", [False, True])
 def test_only_decision_requests_a_bounded_json_response(monkeypatch, agent, with_tools):
     api = Mock(return_value=response(message('{"id":"salle_054"}')))
-    monkeypatch.setattr(llm, "client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
+    monkeypatch.setattr(llm, "client", lambda *_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
     tools = [llm.tool_schema("get_venues", "Recherche", {})] if with_tools else None
     llm.chat([{"role": "user", "content": "Retournez du JSON"}], tools=tools, agent=agent)
     args = api.call_args.kwargs
     if agent == "decision making agent":
-        assert args["max_tokens"] == 1024
+        assert args["max_tokens"] == llm.MAX_TOKENS_DECISION
         assert args["response_format"] == {"type": "json_object"}
         assert args["extra_body"] == {"reasoning": {"effort": "low"}, "provider": {"require_parameters": True}}
     else:
@@ -73,9 +73,9 @@ def test_only_decision_requests_a_bounded_json_response(monkeypatch, agent, with
 def test_unknown_backend_keeps_the_limit_without_openrouter_extensions(monkeypatch):
     monkeypatch.setattr(llm, "BASE_URL", "http://localhost:11434/v1")
     api = Mock(return_value=response(message('{"id":"salle_054"}')))
-    monkeypatch.setattr(llm, "client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
+    monkeypatch.setattr(llm, "client", lambda *_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
     llm.chat([], agent="decision making agent")
-    assert api.call_args.kwargs["max_tokens"] == 1024
+    assert api.call_args.kwargs["max_tokens"] == llm.MAX_TOKENS_DECISION
     assert not {"response_format", "extra_body"} & api.call_args.kwargs.keys()
 
 
@@ -156,7 +156,7 @@ def test_party_nested_json_then_length_and_catering_only_resume(monkeypatch, tmp
                 assert payload["categories"] == ["venue", "catering", "provider"]
             return response(message(encode(PLANNING if task == "planning" else ALLOCATION)))
         assert payload["preferences"] == PREFERENCES
-        assert params["max_tokens"] == 1024 and params["response_format"] == {"type": "json_object"}
+        assert params["max_tokens"] == llm.MAX_TOKENS_DECISION and params["response_format"] == {"type": "json_object"}
         rows = payload["search"]["candidates"]
         assert len(rows) > 1
         row = rows[1]  # Le choix du LLM simulé n'est pas remplacé par le premier résultat.
@@ -175,7 +175,7 @@ def test_party_nested_json_then_length_and_catering_only_resume(monkeypatch, tmp
         selected[task] = choice
         return response(message(encode(choice)))
 
-    monkeypatch.setattr(llm, "client", lambda: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
+    monkeypatch.setattr(llm, "client", lambda *_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
     monkeypatch.setattr(agent_module, "chat", llm.chat)
     conversation = run_conversation(REQUEST, directory=tmp_path, orchestrator_factory=create_orchestrator)
     data = conversation["event_data"]

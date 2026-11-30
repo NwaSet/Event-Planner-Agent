@@ -137,19 +137,28 @@ cp .env.example .env
 Open `.env` and configure your LLM provider:
 
 ```env
-LLM_BASE_URL=https://openrouter.ai/api/v1
-LLM_API_KEY=your-api-key-here
-LLM_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
+# Orchestrator (Supervisor)
+LLM_BASE_URL_ORCHESTRATOR=https://openrouter.ai/api/v1
+LLM_API_KEY_ORCHESTRATOR=your-api-key-here
+LLM_MODEL_ORCHESTRATOR=nvidia/nemotron-3-ultra-550b-a55b:free
+# Agents (Planning, Budgetary, Decision-Making, Writer) — optional
+LLM_BASE_URL_AGENTS=
+LLM_API_KEY_AGENTS=
+LLM_MODEL_AGENTS=
 OVERPASS_URL=https://overpass-api.de/api
-LLM_PRICE_INPUT_PER_M=0.20
-LLM_PRICE_OUTPUT_PER_M=0.80
+LLM_PRICE_INPUT_PER_M_ORCHESTRATOR=0.20
+LLM_PRICE_OUTPUT_PER_M_ORCHESTRATOR=0.80
+LLM_PRICE_INPUT_PER_M_AGENTS=
+LLM_PRICE_OUTPUT_PER_M_AGENTS=
 ```
+
+Two models can be used: one for the orchestrator (Supervisor) and one for the four specialist agents. Each empty `_AGENTS` line reuses the orchestrator value, so a single model needs only the `_ORCHESTRATOR` lines; set only `LLM_MODEL_AGENTS` to use another model from the same provider. The orchestrator key is reused only when the agents use the same URL: it is never sent to another provider, so a different `LLM_BASE_URL_AGENTS` needs its own `LLM_API_KEY_AGENTS` (except for a local server such as Ollama). The previous names `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` are still accepted for the orchestrator.
 
 Make sure that the selected model is available from your LLM provider and supports tool calls. Prefer an exact model identifier: a router such as `openrouter/free` may answer with a different model on every call, which makes runs and cost measurements impossible to compare.
 
 `OVERPASS_URL` is required to find the nearest compatible commune when the requested city has no match (`/interpreter` is added automatically); `OVERPASS_KEY` is optional.
 
-`LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are optional indicative prices in US dollars per million tokens (the values above are examples only). They estimate what each request would cost if the model were paid, without any payment or billing call. Without them, only token counts are shown.
+The `LLM_PRICE_*_PER_M_ORCHESTRATOR` and `LLM_PRICE_*_PER_M_AGENTS` variables are optional indicative prices in US dollars per million tokens (the values above are examples only). They estimate what each request would cost if the model were paid, without any payment or billing call. Each agent's tokens are priced with the rate of its own model and the total is the sum. Empty agent rates reuse the orchestrator rate only when the agents use the same model; with another model and no rate, the agents' cost and the total stay "not estimated" rather than being computed with the wrong price. The previous names `LLM_PRICE_INPUT_PER_M` / `LLM_PRICE_OUTPUT_PER_M` are still accepted for the orchestrator. Without any rate, only token counts are shown. Offline report from the log: `python -m model.usage --input 0.20 --output 0.80 [--input-agents 0.05 --output-agents 0.10]`.
 
 **Important:** Never commit your `.env` file or API keys to GitHub.
 
@@ -212,7 +221,11 @@ streamlit run streamlit_app.py
 - While a turn runs, the agents' exchange is shown as a conversation: each agent speaks in its own bubble with its own icon and colored name (Supervisor violet/hub, Planning blue/calendar, Budgetary green/savings, Decision-Making orange/storefront, Writer red/edit), followed by what it is doing. For example, the Supervisor delegates to Planning, then Planning receives its mission, computes a date and returns its result. Each line comes from a real `model.trace` event. When the turn ends, the whole exchange collapses into one line (`Organisation terminée en 12 s · 3 agents · 11 étapes`), with the final answer below it; clicking that line reopens the full exchange.
 - The **⋯** button on the right of each conversation in the left panel renames it or deletes it (confirmation required). Both operations go through `rename_conversation` / `delete_conversation` in `dao/conversation_dao.py` and never call a model.
 - Clarification questions are answered in the input field. Plan and email approvals show **Approuver** / **Refuser** buttons, which send exactly the `oui` / `non` messages used in the terminal; a requested modification is typed in the input field. Nothing is approved without a click and no email is ever sent.
-- The **+** button left of the input opens the technical details: truncated traces of the last exchange and the saved event state.
+- Under each answer that has saved usage data, a folded **Consommation** block shows calls and input/output tokens, a per-agent table, the estimated cost (per agent with the rate of its model, total only when every agent is priced — an estimate, not an invoice) and the request id. Older answers without usage data show nothing. The view only reads the values saved by the core; it never computes prices.
+- The **+** button left of the input opens the technical details: the cumulated consumption of the whole conversation (cumulated cost only if every request has one), truncated traces of the last exchange and the saved event state.
+- If the same conversation was changed in another tab or in the terminal, sending a message is refused before any model call; the conversation is reloaded from disk with a warning, and the message or approval is never replayed automatically.
+
+**Local access only:** `.streamlit/config.toml` sets `server.address = "127.0.0.1"`. The interface has no authentication, so it must not be reachable from the local network: anyone on it could read, rename or delete conversations, approve plans or drafts, and start LLM calls billed to the owner's API key. Do not override this setting (for example with `--server.address 0.0.0.0`) on a shared network.
 
 Opening a conversation never calls a model; the active conversation is kept in the URL (`?c=<id>`) so a browser reload reopens it. Input is disabled while a turn runs, which prevents duplicate submissions. Conversations created in Streamlit can be continued in the terminal and vice versa.
 
@@ -632,7 +645,7 @@ Successful usage is stored in `data/logs/logs.jsonl`, including the returned mod
 
 ### Tokens and estimated cost per request
 
-After each answer, the terminal shows a **"Consommation de la demande"** table: LLM calls, input tokens and output tokens per agent (Supervisor and specialists), with a total. When `LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are set, an estimated cost column is added. The same summary is saved with the assistant message (`messages[-1].usage`) in the conversation JSON file. A yes/no validation handled by Python shows no LLM call.
+After each answer, the terminal shows a **"Consommation de la demande"** table: LLM calls, input tokens and output tokens per agent (Supervisor and specialists), with a total. When rates are set, an estimated cost column is added: each agent uses the rate of its own model (`_ORCHESTRATOR` or `_AGENTS`), `n/d` marks an agent whose model has no rate, and the total is shown only when every agent is priced. The same summary is saved with the assistant message (`messages[-1].usage`) in the conversation JSON file. A yes/no validation handled by Python shows no LLM call.
 
 The cost is an estimate computed as `input_tokens × input_price + output_tokens × output_price` (per million tokens), never a provider invoice. To price past requests again with other rates, for example to compare two models, use the journal:
 

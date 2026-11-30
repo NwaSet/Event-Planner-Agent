@@ -814,7 +814,7 @@ def test_provider_refusal_is_not_repaired_as_json(monkeypatch):
     client = Mock()
     client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(
         finish_reason="stop", message=SimpleNamespace(content=None, refusal="Refus explicite", tool_calls=None))])
-    monkeypatch.setattr(llm, "client", lambda: client)
+    monkeypatch.setattr(llm, "client", lambda *_: client)
     monkeypatch.setattr(llm, "_enregistrer_usage", Mock())
     monkeypatch.setattr(agent_module, "chat", llm.chat)
     run = EventRun("Date")
@@ -1303,7 +1303,7 @@ def test_tool_use_failed_has_no_identical_retry(monkeypatch):
     error = llm.openai.BadRequestError("tool_use_failed", response=httpx.Response(400, request=httpx.Request("POST", "https://example.test")), body=None)
     client = Mock()
     client.chat.completions.create.side_effect = error
-    monkeypatch.setattr(llm, "client", lambda: client)
+    monkeypatch.setattr(llm, "client", lambda *_: client)
     with pytest.raises(llm.ErreurLLM, match="400"):
         llm.chat([{"role": "user", "content": "test"}])
     assert client.chat.completions.create.call_count == 1
@@ -1314,7 +1314,7 @@ def test_rate_limit_retries_count_against_shared_limit(monkeypatch):
     error = llm.openai.RateLimitError("429", response=httpx.Response(429, request=httpx.Request("POST", "https://example.test")), body=None)
     client = Mock()
     client.chat.completions.create.side_effect = error
-    monkeypatch.setattr(llm, "client", lambda: client)
+    monkeypatch.setattr(llm, "client", lambda *_: client)
     monkeypatch.setattr(llm.time, "sleep", Mock())
     monkeypatch.setattr(agent_module, "chat", llm.chat)
     counters = {"llm_calls": 0, "max_llm_calls": 2}
@@ -1409,7 +1409,7 @@ def test_truncated_provider_response_is_not_promoted(monkeypatch, reason):
     client = Mock()
     client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(
         finish_reason=reason, message=message('{"id":"salle_001"}'))])
-    monkeypatch.setattr(llm, "client", lambda: client)
+    monkeypatch.setattr(llm, "client", lambda *_: client)
     monkeypatch.setattr(llm, "_enregistrer_usage", Mock())
     with pytest.raises(llm.ErreurLLM, match="interrompue"):
         llm.chat([{"role": "user", "content": "test"}])

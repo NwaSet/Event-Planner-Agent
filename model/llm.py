@@ -22,13 +22,64 @@ from model import usage as usages
 RACINE = Path(__file__).resolve().parent.parent
 load_dotenv(RACINE / ".env")
 
-BASE_URL = os.getenv("LLM_BASE_URL", "")
-API_KEY = os.getenv("LLM_API_KEY", "")
-MODELE = os.getenv("LLM_MODEL", "")
+ORCHESTRATEUR = "Supervisor"  # seul agent servi par la configuration « orchestrateur »
+# Plafond de sortie du Decision-Making Agent : une sélection ne contient que quelques IDs.
+MAX_TOKENS_DECISION = 2048
+
+
+def _env(*noms):
+    """Première variable non vide parmi `noms` (espaces ignorés)."""
+    for nom in noms:
+        valeur = os.getenv(nom, "").strip()
+        if valeur:
+            return valeur
+    return ""
+
+
+# Orchestrateur (Supervisor). Les anciens noms LLM_BASE_URL / LLM_API_KEY / LLM_MODEL restent acceptés.
+BASE_URL = _env("LLM_BASE_URL_ORCHESTRATOR", "LLM_BASE_URL")
+API_KEY = _env("LLM_API_KEY_ORCHESTRATOR", "LLM_API_KEY")
+MODELE = _env("LLM_MODEL_ORCHESTRATOR", "LLM_MODEL")
+# Agents spécialisés (Planning, Budgetary, Decision-Making, Writer). Une valeur vide reprend
+# celle de l'orchestrateur ; la résolution a lieu à chaque appel (voir configuration()).
+BASE_URL_AGENTS = _env("LLM_BASE_URL_AGENTS")
+API_KEY_AGENTS = _env("LLM_API_KEY_AGENTS")
+MODELE_AGENTS = _env("LLM_MODEL_AGENTS")
+
+
+def configuration(agent=ORCHESTRATEUR):
+    """URL, clé et modèle de cet agent : profil « orchestrateur » ou « agents »."""
+    if agent == ORCHESTRATEUR:
+        return {"profil": "orchestrateur", "suffixe": "_ORCHESTRATOR",
+                "base_url": BASE_URL, "api_key": API_KEY, "model": MODELE}
+    base_url = BASE_URL_AGENTS or BASE_URL
+    # La clé de l'orchestrateur n'est reprise que pour le même fournisseur : jamais envoyée ailleurs.
+    api_key = API_KEY_AGENTS or (API_KEY if base_url == BASE_URL else "")
+    return {"profil": "agents", "suffixe": "_AGENTS",
+            "base_url": base_url, "api_key": api_key, "model": MODELE_AGENTS or MODELE}
 # Tarifs indicatifs en dollars par million de tokens, pour chiffrer une demande comme si
 # le modèle était payant. Absents ou invalides : les tokens sont affichés sans coût.
-PRIX_ENTREE = usages.parse_price(os.getenv("LLM_PRICE_INPUT_PER_M"))
-PRIX_SORTIE = usages.parse_price(os.getenv("LLM_PRICE_OUTPUT_PER_M"))
+# Orchestrateur : les anciens noms LLM_PRICE_INPUT_PER_M / LLM_PRICE_OUTPUT_PER_M restent acceptés.
+PRIX_ENTREE = usages.parse_price(_env("LLM_PRICE_INPUT_PER_M_ORCHESTRATOR", "LLM_PRICE_INPUT_PER_M"))
+PRIX_SORTIE = usages.parse_price(_env("LLM_PRICE_OUTPUT_PER_M_ORCHESTRATOR", "LLM_PRICE_OUTPUT_PER_M"))
+# Agents : tarif du modèle des agents (None = non configuré, voir prix()).
+PRIX_ENTREE_AGENTS = usages.parse_price(_env("LLM_PRICE_INPUT_PER_M_AGENTS"))
+PRIX_SORTIE_AGENTS = usages.parse_price(_env("LLM_PRICE_OUTPUT_PER_M_AGENTS"))
+
+
+def prix(agent=ORCHESTRATEUR):
+    """(entrée, sortie) en USD par million de tokens pour le modèle de cet agent ; None = inconnu.
+
+    Sans tarif propre, les agents ne reprennent celui de l'orchestrateur que s'ils utilisent le
+    même modèle chez le même fournisseur : un autre modèle n'est jamais chiffré au mauvais prix.
+    """
+    if agent == ORCHESTRATEUR:
+        return PRIX_ENTREE, PRIX_SORTIE
+    agents, orchestrateur = configuration(agent), configuration(ORCHESTRATEUR)
+    meme_modele = (agents["model"], agents["base_url"]) == (orchestrateur["model"], orchestrateur["base_url"])
+    entree = PRIX_ENTREE_AGENTS if PRIX_ENTREE_AGENTS is not None else (PRIX_ENTREE if meme_modele else None)
+    sortie = PRIX_SORTIE_AGENTS if PRIX_SORTIE_AGENTS is not None else (PRIX_SORTIE if meme_modele else None)
+    return entree, sortie
 
 FICHIER_TRACES = RACINE / "data/logs/logs.jsonl"
 JOURNAL = deque(maxlen=1000)                 # derniers appels du processus, mémoire bornée
@@ -82,34 +133,39 @@ def nouvelle_demande():
     return demande_en_cours
 
 
-def verifier_configuration():
-    """Renvoie None si la configuration semble correcte, sinon un message d'erreur."""
-    en_local = "localhost" in BASE_URL or "127.0.0.1" in BASE_URL
-    if not en_local and (not API_KEY or "collez-votre-cle" in API_KEY):
-        return ("Aucune clé API trouvée.\n"
-                "  1. Copiez le fichier .env.example en .env (dans le dossier code/)\n"
-                "  2. Collez votre clé dans LLM_API_KEY=...\n"
-)
+def verifier_configuration(agent=None):
+    """None si la configuration semble correcte, sinon un message d'erreur.
+
+    Sans agent : vérifie l'orchestrateur puis les agents (les deux servent à chaque demande).
+    """
+    for nom in [agent] if agent else [ORCHESTRATEUR, "agents"]:
+        config = configuration(nom)
+        en_local = "localhost" in config["base_url"] or "127.0.0.1" in config["base_url"]
+        if not en_local and (not config["api_key"] or "collez-votre-cle" in config["api_key"]):
+            return (f"Aucune clé API trouvée pour {'l’orchestrateur' if config['profil'] == 'orchestrateur' else 'les agents'}.\n"
+                    "  1. Copiez le fichier .env.example en .env (à la racine du projet)\n"
+                    f"  2. Collez votre clé dans LLM_API_KEY{config['suffixe']}=...\n")
     return None
 
 
-_client = None
+_clients = {}
 
 
-def client():
-    """Crée le client une seule fois (on vérifie d'abord la configuration)."""
-    global _client
-    if _client is None:
-        probleme = verifier_configuration()
+def client(agent=ORCHESTRATEUR):
+    """Client OpenAI du profil de cet agent, créé une fois par fournisseur et clé."""
+    config = configuration(agent)
+    cle = (config["base_url"], config["api_key"])
+    if cle not in _clients:
+        probleme = verifier_configuration(agent)
         if probleme:
             raise ErreurLLM(probleme)
-        _client = openai.OpenAI(
-            base_url=BASE_URL,
-            api_key=API_KEY or "ollama",
+        _clients[cle] = openai.OpenAI(
+            base_url=config["base_url"],
+            api_key=config["api_key"] or "ollama",
             max_retries=0,
             timeout=120,
         )
-    return _client
+    return _clients[cle]
 
 
 # --- Appel au modèle --------------------------------------------------------
@@ -125,11 +181,13 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
         .content     -> le texte de la réponse (peut être vide)
         .tool_calls  -> la liste des outils que le modèle veut appeler (ou None)
     """
-    parametres = {"model": MODELE, "messages": messages, "temperature": temperature}
+    config = configuration(agent)
+    modele, base_url, suffixe = config["model"], config["base_url"], config["suffixe"]
+    parametres = {"model": modele, "messages": messages, "temperature": temperature}
     if agent == "decision making agent":
         # Une sélection contient quelques IDs ; le plafond couvre aussi sa réparation.
-        parametres["max_tokens"] = 1024
-        if urlsplit(BASE_URL).hostname == "openrouter.ai":
+        parametres["max_tokens"] = MAX_TOKENS_DECISION
+        if urlsplit(base_url).hostname == "openrouter.ai":
             # JSON mode conserve aussi le retour métier {"error": ...} et les outils ReAct.
             parametres["response_format"] = {"type": "json_object"}
             parametres["extra_body"] = {"reasoning": {"effort": "low"},
@@ -145,7 +203,7 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
             count_llm_call()
         debut = time.time()
         try:
-            reponse = client().chat.completions.create(**parametres)
+            reponse = client(agent).chat.completions.create(**parametres)
             break
         except openai.RateLimitError:
             counters = run_counters.get()
@@ -160,16 +218,16 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
             time.sleep(attente)
         except openai.AuthenticationError:
             raise ErreurLLM("Clé API refusée (erreur 401).\n"
-                            "  Vérifiez LLM_API_KEY dans le fichier .env (pas d'espace, pas de guillemets)\n"
-                            "  et que la clé correspond bien au fournisseur de LLM_BASE_URL.") from None
+                            f"  Vérifiez LLM_API_KEY{suffixe} dans le fichier .env (pas d'espace, pas de guillemets)\n"
+                            f"  et que la clé correspond bien au fournisseur de LLM_BASE_URL{suffixe}.") from None
         except openai.PermissionDeniedError:
             raise ErreurLLM("Accès refusé (erreur 403) : votre compte n'a pas accès à ce modèle\n"
-                            f"  ({MODELE}). Vérifiez LLM_MODEL ou les droits de votre plan.") from None
+                            f"  ({modele}). Vérifiez LLM_MODEL{suffixe} ou les droits de votre plan.") from None
         except openai.NotFoundError:
-            raise ErreurLLM(f"Modèle ou adresse introuvable (erreur 404) : modèle '{MODELE}' sur {BASE_URL}.\n"
-                            "  Vérifiez LLM_MODEL et LLM_BASE_URL. Avec Ollama : ollama pull <modèle>.") from None
+            raise ErreurLLM(f"Modèle ou adresse introuvable (erreur 404) : modèle '{modele}' sur {base_url}.\n"
+                            f"  Vérifiez LLM_MODEL{suffixe} et LLM_BASE_URL{suffixe}. Avec Ollama : ollama pull <modèle>.") from None
         except openai.APIConnectionError:
-            raise ErreurLLM(f"Impossible de joindre {BASE_URL}.\n"
+            raise ErreurLLM(f"Impossible de joindre {base_url}.\n"
                             "  Vérifiez votre connexion internet (ou, avec Ollama, que 'ollama serve' tourne).") from None
         except openai.BadRequestError:
             # Une erreur sémantique ne se corrige pas en renvoyant la même requête.
@@ -191,7 +249,7 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
     duree = time.time() - debut
     if not getattr(reponse, "choices", None):
         raise ErreurLLM("Réponse du fournisseur sans contenu exploitable.")
-    _enregistrer_usage(reponse, agent, duree)
+    _enregistrer_usage(reponse, agent, duree, modele)
     if reponse.choices[0].finish_reason == "length":
         raise SortieInterrompue("Réponse du modèle interrompue : length")
     if reponse.choices[0].finish_reason == "content_filter":
@@ -202,8 +260,9 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
     return reponse.choices[0].message
 
 
-def _enregistrer_usage(reponse, agent, duree):
-    """Note les tokens consommés dans JOURNAL et dans traces.jsonl."""
+def _enregistrer_usage(reponse, agent, duree, modele=None):
+    """Note les tokens consommés dans JOURNAL et dans traces.jsonl (modèle demandé pour cet agent)."""
+    modele = modele or configuration(agent)["model"]
     usage = reponse.usage
     message = reponse.choices[0].message
     token_details = getattr(usage, "completion_tokens_details", None)
@@ -211,8 +270,8 @@ def _enregistrer_usage(reponse, agent, duree):
         "horodatage": datetime.now().isoformat(timespec="seconds"),
         "demande": demande_en_cours,
         "agent": agent,
-        "modele": MODELE,
-        "modele_retourne": getattr(reponse, "model", MODELE),
+        "modele": modele,
+        "modele_retourne": getattr(reponse, "model", modele),
         "finish_reason": getattr(reponse.choices[0], "finish_reason", None),
         "prompt_tokens": usage.prompt_tokens if usage else 0,
         "completion_tokens": usage.completion_tokens if usage else 0,
@@ -298,14 +357,15 @@ def tool_message(appel, resultat):
 def resume_couts(prix_input_par_million=None, prix_output_par_million=None):
     """
     Affiche les tokens consommés depuis le lancement du script, agent par agent,
-    et le coût estimé. Prix en dollars par million de tokens ; par défaut ceux de
-    LLM_PRICE_INPUT_PER_M et LLM_PRICE_OUTPUT_PER_M (0 s'ils sont absents).
-    Renvoie le coût total estimé.
+    et le coût estimé. Prix en dollars par million de tokens : ceux passés en argument valent
+    pour tous les agents ; sinon chaque agent utilise le tarif de son modèle (prix(), 0 s'il
+    est absent). Renvoie le coût total estimé.
     """
-    if prix_input_par_million is None:
-        prix_input_par_million = PRIX_ENTREE or 0
-    if prix_output_par_million is None:
-        prix_output_par_million = PRIX_SORTIE or 0
+    def tarif(agent):
+        entree, sortie = prix(agent)
+        return (prix_input_par_million if prix_input_par_million is not None else entree or 0,
+                prix_output_par_million if prix_output_par_million is not None else sortie or 0)
+
     par_agent = {}
     for entree in JOURNAL:
         stats = par_agent.setdefault(entree["agent"], {"appels": 0, "in": 0, "out": 0})
@@ -313,13 +373,16 @@ def resume_couts(prix_input_par_million=None, prix_output_par_million=None):
         stats["in"] += entree["prompt_tokens"]
         stats["out"] += entree["completion_tokens"]
 
-    tableau = Table(title=f"Consommation (modèle : {MODELE})")
+    agents = configuration("agents")["model"]
+    modeles = f"modèle : {MODELE}" if agents == MODELE else f"orchestrateur : {MODELE} · agents : {agents}"
+    tableau = Table(title=f"Consommation ({modeles})")
     for colonne in ["Agent", "Appels", "Tokens entrée", "Tokens sortie", "Coût estimé ($)"]:
         tableau.add_column(colonne, justify="left" if colonne == "Agent" else "right")
 
     total = {"appels": 0, "in": 0, "out": 0, "cout": 0.0}
     for agent, stats in par_agent.items():
-        cout = (stats["in"] * prix_input_par_million + stats["out"] * prix_output_par_million) / 1_000_000
+        prix_entree, prix_sortie = tarif(agent)
+        cout = (stats["in"] * prix_entree + stats["out"] * prix_sortie) / 1_000_000
         tableau.add_row(agent, str(stats["appels"]), str(stats["in"]), str(stats["out"]), f"{cout:.6f}")
         total["appels"] += stats["appels"]
         total["in"] += stats["in"]

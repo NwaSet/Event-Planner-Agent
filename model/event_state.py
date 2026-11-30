@@ -147,8 +147,36 @@ def specialist_text(text):
     return trace.clean_text(text, SPECIALIST_TEXT_LIMIT).strip()
 
 
+_JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def load_json_object(text):
+    """JSON pur ; sinon l'objet final d'une réponse rédigée (« … ```json {…}``` » ou « … {…} »).
+
+    Certains modèles (DeepSeek…) écrivent leur raisonnement avant l'objet demandé. On ne retient
+    que le dernier bloc ```json``` ou l'objet qui termine la réponse : jamais un objet perdu au
+    milieu du texte. Le contenu est ensuite validé par les mêmes règles strictes.
+    """
+    try:
+        return json.loads(text)
+    except ValueError as error:
+        original = error
+    fenced = _JSON_FENCE.findall(text)
+    if fenced:
+        return json.loads(fenced[-1])
+    stripped, decoder = text.rstrip(), json.JSONDecoder()
+    for start in (index for index, char in enumerate(stripped) if char == "{"):
+        try:
+            value, end = decoder.raw_decode(stripped, start)
+        except ValueError:
+            continue
+        if end == len(stripped):  # l'objet le plus englobant qui termine la réponse
+            return value
+    raise original
+
+
 def parse_object(text):
-    value = json.loads(text)
+    value = load_json_object(text)
     if not isinstance(value, dict):
         raise ValueError("Un objet JSON est attendu.")
     if isinstance(value.get("error"), str) and value["error"].strip():

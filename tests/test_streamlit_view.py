@@ -473,3 +473,160 @@ def test_round_logo_is_the_orchestrator_avatar_and_other_agents_keep_their_icons
     assert view.agent_avatar("Planning Agent") == view.AGENT_ICONS["Planning Agent"]
     assert view.bubble_markdown("Planning Agent", ["calcule une date", "rend son résultat"]) \
         == ":blue[**Planning Agent**]  \ncalcule une date  \nrend son résultat"
+
+
+# ##### Consommation (tokens et coût sauvegardés par le cœur) #####
+
+def make_usage(demande="1a2b3c4d", cost=0.0031):
+    """Forme sauvegardée par le contrôleur dans messages[i]["usage"] (model.usage.summarize)."""
+    agents = {"Supervisor": {"calls": 3, "prompt_tokens": 12000, "completion_tokens": 900,
+                             "cost": None if cost is None else 0.0021},
+              "planning agent": {"calls": 1, "prompt_tokens": 3000, "completion_tokens": 400,
+                                 "cost": None if cost is None else 0.0010}}
+    return {"demande": demande, "agents": agents,
+            "total": {"calls": 4, "prompt_tokens": 15000, "completion_tokens": 1300, "total_tokens": 16300, "cost": cost},
+            "models": ["nvidia/demo-model"],
+            "prices": {"input": None, "output": None, "unit": "USD / million de tokens"},
+            "estimate": "Coût indicatif calculé avec les prix configurés, pas une facture."}
+
+
+def test_usage_helpers_read_saved_values_only():
+    usage = make_usage()
+    assert view.message_usage({"role": "assistant", "content": "x"}) is None  # anciens messages
+    assert view.message_usage({"role": "assistant", "content": "x", "usage": "invalide"}) is None
+    assert view.message_usage({"role": "assistant", "content": "x", "usage": usage}) is usage
+    assert view.usage_summary(usage) == "4 appels · 15 000 tokens en entrée · 1 300 tokens en sortie"
+    assert view.usage_cost(usage) == "Coût estimé : 0.003100 USD — estimation, pas une facture."
+    assert view.usage_cost(make_usage(cost=None)) is None
+    assert view.usage_rows(usage)[0] == {"Agent": "Supervisor", "Appels": 3, "Tokens entrée": 12000,
+                                         "Tokens sortie": 900, "Coût estimé (USD)": 0.0021}
+    assert "Coût estimé (USD)" not in view.usage_rows(make_usage(cost=None))[0]
+    assert view.usage_rows(usage)[1]["Agent"] == "Planning Agent"  # nom interne du journal -> nom affiché
+
+
+def test_conversation_usage_sums_saved_usages_and_never_underestimates_cost():
+    def conversation(*usages):
+        messages = [{"role": "user", "content": "demande"}]
+        for usage in usages:
+            messages.append({"role": "assistant", "content": "réponse", **({"usage": usage} if usage else {})})
+        return {"messages": messages}
+
+    assert view.conversation_usage(conversation(None)) is None
+    cumul = view.conversation_usage(conversation(make_usage("a"), None, make_usage("b")))
+    assert cumul["requests"] == 2
+    assert cumul["total"] == {"calls": 8, "prompt_tokens": 30000, "completion_tokens": 2600,
+                              "total_tokens": 32600, "cost": 0.0062}
+    assert cumul["agents"]["Supervisor"] == {"calls": 6, "prompt_tokens": 24000, "completion_tokens": 1800,
+                                             "cost": 0.0042}
+    mixed = view.conversation_usage(conversation(make_usage("a"), make_usage("b", cost=None)))
+    assert mixed["total"]["cost"] is None and mixed["agents"]["Supervisor"]["cost"] is None
+    assert mixed["total"]["prompt_tokens"] == 30000
+
+
+def test_usage_is_shown_folded_under_each_answer_and_cumulated_in_details(ui):
+    ui.holder.orchestrator = FakeOrchestrator("Première réponse")
+    ui.holder.orchestrator.last_usage = make_usage("1a2b3c4d")
+    send(ui.app, "Une soirée à Namur")
+    ui.holder.orchestrator = FakeOrchestrator("Deuxième réponse")
+    ui.holder.orchestrator.last_usage = make_usage("5e6f7a8b", cost=None)
+    send(ui.app, "Ajoute un traiteur")
+    app = ui.app
+    saved_messages = dao.load_conversation(saved(ui.directory)[0]["conversation_id"], ui.directory)["messages"]
+    assert saved_messages[1]["usage"]["demande"] == "1a2b3c4d"  # valeurs du cœur, conservées telles quelles
+    expanders = [expander for expander in app.expander if expander.label.startswith("Consommation")]
+    assert [expander.label for expander in expanders] == ["Consommation · 16 300 tokens"] * 2
+    first, second = ([caption.value for caption in expander.caption] for expander in expanders)
+    assert "4 appels · 15 000 tokens en entrée · 1 300 tokens en sortie" in first
+    assert "Coût estimé : 0.003100 USD — estimation, pas une facture." in first
+    assert any("Demande 1a2b3c4d" in caption for caption in first)
+    assert not any("Coût estimé" in caption for caption in second)  # pas de prix configuré
+    assert len(expanders[0].dataframe) == 1
+    captions = [caption.value for caption in app.caption]
+    assert "Consommation de la conversation (2 demandes)" in captions  # cumul dans « + »
+    assert "Coût cumulé non affiché : certaines demandes n'ont pas de coût enregistré." in captions
+    assert chat_texts(app)[1] == ("assistant", "Première réponse")
+
+
+def test_old_answers_without_usage_have_no_consumption_block(ui):
+    send(ui.app, "Une soirée")
+    assert not [expander for expander in ui.app.expander if expander.label.startswith("Consommation")]
+    assert not any("Consommation de la conversation" in caption.value for caption in ui.app.caption)
+
+
+# ##### Verrouillage optimiste #####
+
+def modify_elsewhere(directory, conversation_id, text="Message envoyé depuis le terminal"):
+    """Autre fenêtre (onglet, terminal Rich) : charge, ajoute un échange, sauvegarde."""
+    other = dao.load_conversation(conversation_id, directory)
+    other["messages"] += [{"role": "user", "content": text}, {"role": "assistant", "content": "Réponse du terminal"}]
+    dao.save_conversation(other, directory)
+
+
+def test_conflict_detection_matches_the_dao_message(tmp_path):
+    conversation = dao.create_conversation("Une soirée")
+    dao.save_conversation(conversation, tmp_path)
+    stale = dict(conversation)
+    modify_elsewhere(tmp_path, conversation["conversation_id"])
+    with pytest.raises(dao.ConversationError) as raised:
+        dao.save_conversation(stale, tmp_path)
+    assert view.is_conflict(raised.value) and raised.value.conversation is None
+    assert not view.is_conflict(dao.ConversationError("Impossible d'écrire la conversation."))
+
+
+def test_stale_conversation_is_reloaded_with_a_warning_and_the_message_is_not_replayed(ui):
+    app = ui.app
+    send(app, "Une soirée")
+    cid = saved(ui.directory)[0]["conversation_id"]
+    modify_elsewhere(ui.directory, cid)
+    send(app, "Ajoute un traiteur")
+    assert ui.factory.call_count == 1  # aucun appel LLM : refus dès la première sauvegarde
+    assert [warning.value for warning in app.warning] == [view.CONFLICT_WARNING]
+    assert not app.error
+    texts = [text for _, text in chat_texts(app)]
+    assert "Message envoyé depuis le terminal" in texts and "Ajoute un traiteur" not in texts
+    stored = dao.load_conversation(cid, ui.directory)
+    assert [m["content"] for m in stored["messages"]][-2:] == ["Message envoyé depuis le terminal", "Réponse du terminal"]
+    app.run()
+    assert ui.factory.call_count == 1  # pas de nouvel essai automatique
+    send(app, "Ajoute un traiteur")  # renvoyé volontairement : la copie rechargée est à jour
+    assert ui.factory.call_count == 2 and not app.warning
+    assert dao.load_conversation(cid, ui.directory)["messages"][-2]["content"] == "Ajoute un traiteur"
+
+
+def test_validation_click_on_a_stale_copy_is_never_replayed(ui):
+    pending = {"workflow": {"pending_input": {"kind": "plan_approval", "content": "Plan à approuver ?", "revision": 0}}}
+    ui.holder.orchestrator = FakeOrchestrator("Plan à approuver ?", status="waiting", event_data=pending)
+    app = ui.app
+    send(app, "Organise et écris un mail")
+    cid = saved(ui.directory)[0]["conversation_id"]
+    modify_elsewhere(ui.directory, cid, "Finalement nous serons 150")
+    app.button(key="approve_plan_approval").click().run()
+    assert ui.factory.call_count == 1 and [warning.value for warning in app.warning] == [view.CONFLICT_WARNING]
+    stored = dao.load_conversation(cid, ui.directory)
+    assert "oui" not in [m["content"] for m in stored["messages"]]
+    app.run()
+    assert ui.factory.call_count == 1
+
+
+def test_rename_respects_the_lock_and_keeps_the_active_copy_current(ui):
+    app = ui.app
+    send(app, "Une soirée")
+    cid = saved(ui.directory)[0]["conversation_id"]
+    modify_elsewhere(ui.directory, cid)  # rename relit le fichier : il ne perd pas cet échange
+    app.menu_button(key="menu_" + cid).set_value("rename").run()
+    app.text_input(key="rename_title").set_value("Soirée de Noël")
+    next(button for button in app.button if button.label == "Renommer").click().run()
+    stored = dao.load_conversation(cid, ui.directory)
+    assert stored["title"] == "Soirée de Noël" and stored["messages"][-1]["content"] == "Réponse du terminal"
+    send(app, "Ajoute un traiteur")  # la copie active a été remplacée par la version renommée
+    assert ui.factory.call_count == 2 and not app.warning
+    assert dao.load_conversation(cid, ui.directory)["title"] == "Soirée de Noël"
+
+
+def test_partial_cost_keeps_the_known_agent_costs_and_explains_the_missing_total():
+    usage = make_usage()
+    usage["agents"]["planning agent"]["cost"] = None  # second modèle sans tarif
+    usage["total"]["cost"] = None
+    assert view.usage_cost(usage) == "Coût total non estimé : tarif manquant pour le modèle d'un agent."
+    rows = view.usage_rows(usage)
+    assert rows[0]["Coût estimé (USD)"] == 0.0021 and rows[1]["Coût estimé (USD)"] is None

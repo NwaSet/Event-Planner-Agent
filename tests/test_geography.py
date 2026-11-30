@@ -144,3 +144,58 @@ def test_namur_to_dinant_recenters_services_weather_and_documents(monkeypatch):
     assert run.event_data["results"]["catering"] is None
     assert run.event_data["results"]["providers"] == []
     assert run.context("provider")["filters"]["city"] == "Namur"
+
+
+# ---------- URL Overpass : URL de base, URL complète, URL MCP ----------
+
+KEY_PATH = "ovp_TESTKEY1234567890abcd"
+
+
+@pytest.mark.parametrize("configured, expected", [
+    ("https://overpass.example/api", "https://overpass.example/api/interpreter"),
+    ("https://overpass.example/api/", "https://overpass.example/api/interpreter"),
+    ("https://overpass.example/api/interpreter", "https://overpass.example/api/interpreter"),
+    ("https://overpass.example/api/interpreter/", "https://overpass.example/api/interpreter"),
+    ("  https://overpass.example/api/interpreter  ", "https://overpass.example/api/interpreter"),
+    (f"https://api.overpass.ch/v1/{KEY_PATH}/", f"https://api.overpass.ch/v1/{KEY_PATH}/interpreter"),
+    (f"https://api.overpass.ch/v1/{KEY_PATH}/mcp", f"https://api.overpass.ch/v1/{KEY_PATH}/interpreter"),
+    ("https://overpass.example/api?token=abc", "https://overpass.example/api/interpreter?token=abc"),
+])
+def test_base_full_and_mcp_urls_reach_the_interpreter_once(overpass, monkeypatch, configured, expected):
+    monkeypatch.setenv("OVERPASS_URL", configured)
+    assert geography.select_filtered("venues", "Namur", cities=["Dinant"]) == ["Dinant"]
+    assert overpass.call_args.args == (expected,)
+    assert expected.count("/interpreter") == 1 and "/mcp" not in expected
+
+
+def test_effective_url_is_logged_without_the_key(overpass, monkeypatch):
+    logged = []
+    monkeypatch.setattr(geography, "_trace_endpoint",
+                        lambda configured, endpoint: logged.append(geography.masked_url(endpoint)))
+    monkeypatch.setenv("OVERPASS_URL", f"https://api.overpass.ch/v1/{KEY_PATH}/mcp")
+    geography.select_filtered("venues", "Namur", cities=["Dinant"])
+    assert logged == ["https://api.overpass.ch/v1/***/interpreter"]
+    assert geography.masked_url("https://user:pw@overpass.example/api/interpreter?key=abc") \
+        == "https://overpass.example/api/interpreter?***"
+    assert geography.masked_url("https://overpass-api.de/api/interpreter") == "https://overpass-api.de/api/interpreter"
+
+
+def test_real_trace_line_contains_the_masked_url_and_the_mcp_hint(overpass, monkeypatch):
+    from model import trace
+
+    tracer = Mock()
+    monkeypatch.setattr(trace, "tracer", tracer)
+    monkeypatch.setenv("OVERPASS_URL", f"https://api.overpass.ch/v1/{KEY_PATH}/mcp")
+    geography.select_filtered("venues", "Namur", cities=["Dinant"])
+    agent, kind, text = tracer.call_args.args
+    assert (agent, kind) == ("Overpass", "INFO") and KEY_PATH not in text
+    assert "https://api.overpass.ch/v1/***/interpreter" in text and "URL MCP" in text
+
+
+def test_http_errors_stay_explicit_and_do_not_expose_the_url(overpass, monkeypatch):
+    monkeypatch.setenv("OVERPASS_URL", f"https://api.overpass.ch/v1/{KEY_PATH}/interpreter")
+    error = requests.HTTPError(response=SimpleNamespace(status_code=404))
+    overpass.return_value.raise_for_status.side_effect = error
+    with pytest.raises(RuntimeError, match="erreur HTTP 404") as raised:
+        geography.select_filtered("venues", "Namur", cities=["Dinant"])
+    assert KEY_PATH not in str(raised.value) and "overpass.ch" not in str(raised.value)

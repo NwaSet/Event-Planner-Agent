@@ -13,7 +13,7 @@ def _create_orchestrator(*, require_configuration=True):
 
     problem = llm.verifier_configuration()
     if not llm.BASE_URL.strip() or not llm.MODELE.strip():
-        problem = "Renseignez LLM_BASE_URL et LLM_MODEL dans le fichier .env."
+        problem = "Renseignez LLM_BASE_URL_ORCHESTRATOR et LLM_MODEL_ORCHESTRATOR dans le fichier .env."
     if problem and require_configuration:
         raise ConversationError(problem)
     llm.nouvelle_demande()

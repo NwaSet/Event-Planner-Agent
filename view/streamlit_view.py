@@ -174,6 +174,94 @@ def _escape(text):
     return _MD_SPECIAL.sub(r"\\\1", str(text))
 
 
+CONFLICT_WARNING = ("Cette conversation a été modifiée dans une autre fenêtre ; elle a été rechargée. "
+                    "Renvoyez votre message si nécessaire.")
+USAGE_COLUMNS = ("Agent", "Appels", "Tokens entrée", "Tokens sortie")
+COST_COLUMN = "Coût estimé (USD)"
+
+
+def message_usage(message):
+    """Consommation sauvegardée d'une réponse (clé « usage »), ou None pour les anciens messages."""
+    usage = message.get("usage") if isinstance(message, dict) else None
+    if not isinstance(usage, dict) or not isinstance(usage.get("total"), dict):
+        return None
+    return usage
+
+
+def _count(value):
+    return f"{int(value or 0):,}".replace(",", "\u202f")  # séparateur de milliers : espace fine
+
+
+def usage_summary(usage):
+    """Une ligne : appels et tokens d'entrée / sortie, valeurs sauvegardées telles quelles."""
+    total = usage["total"]
+    calls = int(total.get("calls") or 0)
+    return (f"{_count(calls)} appel{'s' if calls > 1 else ''} · {_count(total.get('prompt_tokens'))} tokens en entrée · "
+            f"{_count(total.get('completion_tokens'))} tokens en sortie")
+
+
+def _agent_priced(usage):
+    """Au moins un agent chiffré : avec deux modèles, l'un peut avoir un tarif sans l'autre."""
+    return any(stats.get("cost") is not None for stats in (usage.get("agents") or {}).values())
+
+
+def usage_cost(usage):
+    """Coût estimé sauvegardé, avec sa réserve ; None si aucun prix n'était configuré."""
+    cost = usage["total"].get("cost")
+    if cost is None:
+        if _agent_priced(usage):
+            return "Coût total non estimé : tarif manquant pour le modèle d'un agent."
+        return None
+    return f"Coût estimé : {cost:.6f} USD — estimation, pas une facture."
+
+
+def usage_rows(usage):
+    """Détail par agent (noms affichés comme dans le fil) ; colonne de coût dès qu'un agent est chiffré."""
+    priced = usage["total"].get("cost") is not None or _agent_priced(usage)
+    rows = []
+    for agent, stats in (usage.get("agents") or {}).items():
+        # Le journal garde les noms internes (« planning agent ») ; on affiche « Planning Agent ».
+        row = dict(zip(USAGE_COLUMNS, (AGENT_LABELS.get(agent, agent), int(stats.get("calls") or 0), int(stats.get("prompt_tokens") or 0),
+                                       int(stats.get("completion_tokens") or 0))))
+        if priced:
+            row[COST_COLUMN] = stats.get("cost")
+        rows.append(row)
+    return rows
+
+
+def conversation_usage(conversation):
+    """Cumul des « usage » de toutes les réponses ; None si aucune n'en a.
+
+    Somme des valeurs sauvegardées, sans aucun prix : le coût cumulé n'existe que si chaque
+    demande avait un coût (sinon il serait sous-estimé).
+    """
+    usages = [usage for usage in map(message_usage, (conversation or {}).get("messages", [])) if usage]
+    if not usages:
+        return None
+    keys = ("calls", "prompt_tokens", "completion_tokens")
+    agents, total = {}, dict.fromkeys(keys, 0)
+    for usage in usages:
+        for agent, stats in (usage.get("agents") or {}).items():
+            cumul = agents.setdefault(agent, {**dict.fromkeys(keys, 0), "cost": 0.0})
+            for key in keys:
+                cumul[key] += int(stats.get(key) or 0)
+            cumul["cost"] = None if cumul["cost"] is None or stats.get("cost") is None else cumul["cost"] + stats["cost"]
+        for key in keys:
+            total[key] += int(usage["total"].get(key) or 0)
+    costs = [usage["total"].get("cost") for usage in usages]
+    total["total_tokens"] = total["prompt_tokens"] + total["completion_tokens"]
+    total["cost"] = round(sum(costs), 6) if all(cost is not None for cost in costs) else None
+    for cumul in agents.values():
+        if cumul["cost"] is not None:
+            cumul["cost"] = round(cumul["cost"], 6)
+    return {"requests": len(usages), "agents": agents, "total": total}
+
+
+def is_conflict(error):
+    """Erreur du verrouillage optimiste du DAO (copie en mémoire plus ancienne que le fichier)."""
+    return "modifiée ailleurs" in str(error)
+
+
 def history_signature(directory=None):
     """Noms et dates des fichiers : relire le dossier seulement s'il a changé."""
     root = Path(directory) if directory is not None else CONVERSATIONS_DIR
@@ -195,7 +283,8 @@ def _init_state():
     state = st.session_state
     if "conversation" in state:
         return
-    state.update(conversation=None, busy=False, queued=None, notice=None, traces={}, history=None, dialog=None)
+    state.update(conversation=None, busy=False, queued=None, notice=None, warning=None, traces={}, history=None,
+                 dialog=None)
     # Un rechargement du navigateur rouvre la conversation active, sans aucun appel LLM.
     conversation_id = st.query_params.get("c")
     if conversation_id:
@@ -221,8 +310,7 @@ def _history():
 def _new_conversation():
     if st.session_state.busy:
         return
-    st.session_state.conversation = None
-    st.session_state.notice = None
+    st.session_state.update(conversation=None, notice=None, warning=None)
     st.query_params.clear()
 
 
@@ -232,7 +320,7 @@ def _open_conversation(conversation_id):
         return
     try:
         state.conversation = load_conversation(conversation_id, _directory())
-        state.notice = None
+        state.update(notice=None, warning=None)
         st.query_params["c"] = conversation_id
     except ConversationError as error:
         state.notice = str(error)
@@ -314,7 +402,7 @@ def _queue(text):
     state = st.session_state
     if state.busy or not isinstance(text, str) or not text.strip():
         return
-    state.update(queued=text, busy=True, notice=None)
+    state.update(queued=text, busy=True, notice=None, warning=None)
 
 
 def _on_chat_submit():
@@ -424,7 +512,35 @@ def _timeline(last):
         status.chat_message(agent, avatar=agent_avatar(agent)).markdown(bubble_markdown(agent, actions))
 
 
-def _message(role, content, *, card=None, timeline=None):
+def _usage_details(usage, *, label):
+    """Totaux, tableau par agent et coût éventuel, lus tels quels dans les valeurs sauvegardées."""
+    st.caption(usage_summary(usage))
+    rows = usage_rows(usage)
+    if rows:
+        # Format d'affichage seulement : milliers séparés, coût à 6 décimales comme le terminal.
+        column_config = {name: st.column_config.NumberColumn(format="localized") for name in USAGE_COLUMNS[1:]}
+        column_config[COST_COLUMN] = st.column_config.NumberColumn(format="%.6f")
+        st.dataframe(rows, hide_index=True, column_config=column_config, alt=f"Consommation par agent — {label}")
+    cost = usage_cost(usage)
+    if cost:
+        st.caption(cost)
+
+
+def _usage_expander(usage):
+    """Consommation d'une réponse, repliée sous celle-ci."""
+    total = usage["total"]
+    tokens = int(total.get("prompt_tokens") or 0) + int(total.get("completion_tokens") or 0)
+    with st.expander(f"Consommation · {_count(tokens)} tokens", icon=":material/data_usage:"):
+        _usage_details(usage, label="cette réponse")
+        details = [f"Demande {_escape(usage['demande'])}"] if usage.get("demande") else []
+        if usage.get("models"):
+            details.append("Modèle" + ("s" if len(usage["models"]) > 1 else "") + " : "
+                           + ", ".join(_escape(model) for model in usage["models"]))
+        if details:
+            st.caption(" · ".join(details))
+
+
+def _message(role, content, *, card=None, timeline=None, usage=None):
     avatar = agent_avatar("Supervisor") if role == "assistant" else None
     with st.chat_message(role, avatar=avatar):
         if timeline:
@@ -435,6 +551,8 @@ def _message(role, content, *, card=None, timeline=None):
                 st.markdown(to_markdown(content))
         else:
             st.markdown(to_markdown(content))
+        if usage:
+            _usage_expander(usage)
 
 
 def _pending_controls(conversation):
@@ -489,7 +607,10 @@ def _execute(request):
                     result = continue_conversation(conversation, request, directory=_directory())
             except ConversationError as error:
                 result = error.conversation  # résultat en mémoire si la sauvegarde finale a échoué
-                state.notice = str(error)
+                if result is None and conversation is not None and is_conflict(error):
+                    _reload_after_conflict(conversation["conversation_id"])
+                else:
+                    state.notice = str(error)
             finally:
                 trace.define_listenner(previous)
         seconds = time.monotonic() - start
@@ -503,11 +624,33 @@ def _execute(request):
         st.query_params["c"] = result["conversation_id"]
 
 
+def _reload_after_conflict(conversation_id):
+    """Copie obsolète (autre onglet, terminal) : relire le fichier, prévenir, ne rien rejouer.
+
+    Le message ou la validation n'est jamais renvoyé automatiquement : un « oui » rejoué
+    pourrait approuver un contenu différent de celui que l'utilisateur a vu.
+    """
+    state = st.session_state
+    try:
+        state.conversation = load_conversation(conversation_id, _directory())
+        state.warning = CONFLICT_WARNING
+    except ConversationError as error:
+        state.notice = str(error)
+
+
 def _technical_details(conversation):
     """Contenu du bouton « + » : traces tronquées du dernier échange et état sauvegardé."""
     if not conversation:
         st.caption("Aucune conversation ouverte.")
         return
+    cumul = conversation_usage(conversation)
+    if cumul:
+        st.caption(f"Consommation de la conversation ({cumul['requests']} demande"
+                   f"{'s' if cumul['requests'] > 1 else ''})")
+        _usage_details(cumul, label="conversation entière")
+        if cumul["total"]["cost"] is None and any(
+                (message_usage(m) or {}).get("total", {}).get("cost") is not None for m in conversation["messages"]):
+            st.caption("Coût cumulé non affiché : certaines demandes n'ont pas de coût enregistré.")
     events = (st.session_state.traces.get(conversation["conversation_id"]) or {}).get("events")
     if events:
         st.caption("Traces du dernier échange (tronquées)")
@@ -572,6 +715,8 @@ def _chat():
             st.badge(STATUS_LABELS[conversation["status"]], color="gray")
     if state.notice:
         st.error(state.notice)
+    if state.warning:
+        st.warning(state.warning)
 
     # Saisie déclarée avant l'exécution : elle s'affiche déjà désactivée pendant le traitement.
     _input_bar(conversation)
@@ -588,7 +733,8 @@ def _chat():
                     and conversation["status"] == "waiting" and message["content"] == pending.get("content")):
                 card = {"plan_approval": "Plan à valider", "email_approval": "Brouillon à valider — aucun envoi",
                         "clarification": "Question du Supervisor"}.get(pending["kind"])
-            _message(message["role"], message["content"], card=card, timeline=timeline)
+            _message(message["role"], message["content"], card=card, timeline=timeline,
+                     usage=message_usage(message))
         if conversation["status"] == "running" and not state.queued:
             st.warning("Exécution non finalisée : seuls les éléments déjà sauvegardés sont disponibles. "
                        "Vous pouvez envoyer un nouveau message pour reprendre.")
