@@ -10,6 +10,7 @@ le terminal), lit les conversations via le DAO et affiche les traces réellement
 import os
 import re
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -25,6 +26,16 @@ APP_TITLE = "Event Planner Agent"
 NEW_TITLE = "Nouvelle conversation"
 PLACEHOLDER = "Décris ton événement ou pose une question…"
 RUNNING_LABEL = "Organisation de votre événement en cours…"
+WELCOME_TITLE = "Organiser votre événement"
+BANNER = Path(__file__).resolve().parents[1] / "assets" / "banniere.png"
+LOGO = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
+# Exemples proposés sur une nouvelle conversation : libellé court -> demande envoyée telle quelle.
+EXAMPLES = {
+    ":material/nightlife: Soirée à Namur": "Organise une soirée à Namur pour 100 personnes avec un budget de 10 000 €.",
+    ":material/cake: Anniversaire à Liège": "Je cherche une salle et un traiteur pour un anniversaire de 40 personnes à Liège.",
+    ":material/groups: Afterwork à Mons": "Prépare un afterwork pour 60 collègues à Mons avec de la musique.",
+    ":material/mic: Conférence à Wavre": "Organise une conférence de 150 personnes à Wavre avec sonorisation et projection.",
+}
 STATUS_LABELS = {"running": "Non finalisée", "completed": "Terminée", "partial": "Partielle",
                  "refused": "Validation refusée", "error": "Erreur", "interrupted": "Interrompue",
                  "waiting": "Réponse attendue"}
@@ -37,6 +48,11 @@ AGENT_LABELS = {"Supervisor": "Supervisor", "planning agent": "Planning Agent",
 # Une couleur Streamlit par agent ; l'orchestrateur garde la sienne.
 AGENT_COLORS = {"Supervisor": "violet", "Planning Agent": "blue", "Budgetary Agent": "green",
                 "Decision-Making Agent": "orange", "Writer Agent": "red"}
+# Une icône Material par agent, affichée comme avatar dans le fil des agents.
+AGENT_ICONS = {"Supervisor": ":material/hub:", "Planning Agent": ":material/calendar_month:",
+               "Budgetary Agent": ":material/savings:", "Decision-Making Agent": ":material/storefront:",
+               "Writer Agent": ":material/edit_note:"}
+DEFAULT_ICON = ":material/smart_toy:"
 DELEGATION_LABELS = {"planning_agent": "délègue au Planning Agent : date et horaires",
                      "budgetary_agent": "délègue au Budgetary Agent : répartition du budget",
                      "writer_agent": "délègue au Writer Agent : rédaction du document"}
@@ -134,11 +150,24 @@ def progress_step(event):
     return None
 
 
-def step_markdown(step):
-    """Une ligne par étape : badge coloré de l'agent, puis ce qu'il fait."""
-    agent, action = step
-    color = AGENT_COLORS.get(agent, "gray")
-    return f":{color}-badge[{_escape(agent)}] {_escape(action)}"
+def group_steps(steps):
+    """Regrouper les étapes consécutives d'un même agent : une bulle par prise de parole."""
+    groups = []
+    for agent, action in steps:
+        if groups and groups[-1][0] == agent:
+            groups[-1][1].append(action)
+        else:
+            groups.append((agent, [action]))
+    return groups
+
+
+def timeline_label(steps, seconds, failed):
+    """Ligne unique affichée une fois le tour terminé (durée mesurée, agents et étapes réels)."""
+    agents, count = len({agent for agent, _ in steps}), len(steps)
+    duration = f"{max(1, round(seconds))} s"
+    head = f"Échec après {duration}" if failed else f"Organisation terminée en {duration}"
+    return (f"{head} · {agents} agent{'s' if agents > 1 else ''} · "
+            f"{count} étape{'s' if count > 1 else ''}")
 
 
 def _escape(text):
@@ -298,15 +327,33 @@ def _on_chat_submit():
 # Cible uniquement la classe stable `st-key-history` issue de key="history".
 STYLE = """
 <style>
-.st-key-history button { justify-content: flex-start; text-align: left; }
+.st-key-history button, .st-key-history button div, .st-key-history button span {
+    justify-content: flex-start; text-align: left; }
 .st-key-history button p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .st-key-history [class*="st-key-open_"] { min-width: 0; }
+/* Menu « ⋯ » : seule l'icône, sans la flèche de déroulement (deuxième bloc, aria-hidden). */
+[class*="st-key-menu_"] button > div > div[aria-hidden="true"] { display: none; }
+/* Fil des agents (conteneurs key="agents_saved" / "agents_live") : bulles rapprochées. */
+[class*="st-key-agents_"] [data-testid="stVerticalBlock"] { gap: 0.35rem; }
+[class*="st-key-agents_"] [data-testid="stChatMessage"] { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+/* Logo rond de l'accueil, centré au-dessus du titre. */
+.st-key-welcome_logo { align-items: center; }
+/* Bannière bord à bord en haut de la barre latérale. Les marges latérales de la barre ne sont
+   pas réglables (elles dépendent de la barre de défilement) : la barre devient un conteneur
+   (seul sélecteur interne utilisé), l'image y est fixée en haut sur 100 % de sa largeur, sous le
+   bouton de repli, et `st-key-banner` réserve la hauteur restante sous l'en-tête (3,75rem) moins l'espacement habituel. */
+[data-testid="stSidebar"] { container-type: inline-size; }
+.st-key-banner { height: max(0.5rem, calc(100cqw / 3 - 5.25rem)) !important;
+                 min-height: max(0.5rem, calc(100cqw / 3 - 5.25rem)) !important; flex-shrink: 0 !important; }
+.st-key-banner img { position: fixed; top: 0; left: 0; width: 100cqw !important; max-width: none !important;
+                     height: calc(100cqw / 3) !important; object-fit: cover; border-radius: 0; z-index: -1; }
 </style>
 """
 
 
 def _sidebar():
     state = st.session_state
+    _banner()
     st.markdown(f"### {APP_TITLE}")
     st.button("Nouvelle conversation", icon=":material/add:", on_click=_new_conversation, type="primary",
               width="stretch", disabled=state.busy, key="new_conversation")
@@ -335,8 +382,53 @@ def _sidebar():
     return entries
 
 
-def _message(role, content, *, card=None):
-    with st.chat_message(role):
+@st.cache_resource
+def round_logo(size=256, threshold=60):
+    """Logo du projet dans un disque violet (palette de la bannière) ; None si le fichier manque."""
+    if not LOGO.exists():
+        return None
+    from PIL import Image, ImageDraw
+
+    logo = Image.open(LOGO).convert("RGBA")
+    logo = logo.crop(logo.getchannel("A").point(lambda alpha: 255 if alpha > threshold else 0).getbbox())
+    logo.thumbnail((int(size * 0.74), int(size * 0.74)), Image.LANCZOS)
+    big = size * 4  # disque dessiné en grand puis réduit : bord lissé
+    disc = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    ImageDraw.Draw(disc).ellipse((0, 0, big - 1, big - 1), fill=(38, 18, 72, 255))
+    disc = disc.resize((size, size), Image.LANCZOS)
+    disc.alpha_composite(logo, ((size - logo.width) // 2, (size - logo.height) // 2 + size // 40))
+    return disc
+
+
+def agent_avatar(agent):
+    """Avatar d'un agent : le logo rond pour l'orchestrateur, une icône Material pour les autres."""
+    if agent == "Supervisor":
+        logo = round_logo()
+        if logo is not None:
+            return logo
+    return AGENT_ICONS.get(agent, DEFAULT_ICON)
+
+
+def bubble_markdown(agent, actions):
+    """Nom coloré puis actions, dans un seul bloc Markdown : interligne serré dans la bulle."""
+    lines = [f":{AGENT_COLORS.get(agent, 'gray')}[**{_escape(agent)}**]", *map(_escape, actions)]
+    return "  \n".join(lines)
+
+
+def _timeline(last):
+    """Fil des agents du dernier tour, replié sur une ligne ; un clic l'ouvre."""
+    status = st.container(key="agents_saved").status(
+        timeline_label(last["steps"], last["seconds"], last["failed"]), type="compact",
+        state="error" if last["failed"] else "complete", expanded=False)
+    for agent, actions in group_steps(last["steps"]):
+        status.chat_message(agent, avatar=agent_avatar(agent)).markdown(bubble_markdown(agent, actions))
+
+
+def _message(role, content, *, card=None, timeline=None):
+    avatar = agent_avatar("Supervisor") if role == "assistant" else None
+    with st.chat_message(role, avatar=avatar):
+        if timeline:
+            _timeline(timeline)
         if card:
             with st.container(border=True):
                 st.caption(card)
@@ -366,19 +458,25 @@ def _pending_controls(conversation):
 
 
 def _execute(request):
-    """Un tour synchrone via le contrôleur existant ; les traces alimentent st.status."""
+    """Un tour synchrone via le contrôleur existant ; chaque trace réelle s'ajoute au fil des agents."""
     state = st.session_state
-    events, shown = [], []
-    with st.chat_message("assistant"):
-        status = st.status(RUNNING_LABEL, expanded=True)
+    events, shown, current = [], [], {"agent": None, "slot": None, "actions": []}
+    start = time.monotonic()
+    with st.chat_message("assistant", avatar=agent_avatar("Supervisor")):
+        status = st.container(key="agents_live").status(f":shimmer[{RUNNING_LABEL}]", type="compact", expanded=True)
 
         def listen(event):
             events.append({key: event.get(key) for key in ("heure", "agent", "type")}
                           | {"texte": trace.reduce_text(event.get("texte", ""), 300)})
             step = progress_step(event)
-            if step and (not shown or shown[-1] != list(step)):
-                shown.append(list(step))
-                status.markdown(step_markdown(step))
+            if not step or (shown and shown[-1] == list(step)):
+                return
+            shown.append(list(step))
+            if current["agent"] != step[0]:  # un autre agent prend la parole : nouvelle bulle
+                bubble = status.chat_message(step[0], avatar=agent_avatar(step[0]))
+                current.update(agent=step[0], slot=bubble.empty(), actions=[])
+            current["actions"].append(step[1])
+            current["slot"].markdown(bubble_markdown(step[0], current["actions"]))
 
         previous = getattr(trace, "_listenner", None)
         conversation = state.conversation
@@ -394,24 +492,15 @@ def _execute(request):
                 state.notice = str(error)
             finally:
                 trace.define_listenner(previous)
+        seconds = time.monotonic() - start
         failed = result is None or result["status"] in ("error", "interrupted")
-        status.update(label="Échec de l'exécution" if failed else "Traitement terminé",
+        status.update(label=timeline_label(shown, seconds, failed),
                       state="error" if failed else "complete", expanded=False)
     if result is not None:
         state.conversation = result
-        state.traces[result["conversation_id"]] = {"events": events, "steps": shown, "failed": failed}
+        state.traces[result["conversation_id"]] = {"events": events, "steps": shown, "failed": failed,
+                                                   "seconds": seconds}
         st.query_params["c"] = result["conversation_id"]
-
-
-def _last_steps(conversation):
-    """Étapes réelles du dernier échange de cette session, repliées au-dessus de la réponse."""
-    last = st.session_state.traces.get(conversation["conversation_id"])
-    if not last or not last["steps"]:
-        return
-    status = st.status(f"Étapes de l'orchestration ({len(last['steps'])})",
-                       state="error" if last["failed"] else "complete", expanded=False)
-    for step in last["steps"]:
-        status.markdown(step_markdown(step))
 
 
 def _technical_details(conversation):
@@ -441,9 +530,41 @@ def _input_bar(conversation):
                           disabled=st.session_state.busy)
 
 
+def _on_example():
+    _queue(EXAMPLES.get(st.session_state.get("examples")))
+
+
+def _welcome():
+    """Nouvelle conversation : titre, exemples cliquables et saisie centrés dans la page."""
+    st.space("large")
+    _, center, _ = st.columns([1, 4, 1])
+    with center:
+        logo = round_logo()
+        if logo is not None:
+            with st.container(key="welcome_logo"):
+                st.image(logo, width=110, alt="Logo : deux coupes de champagne qui trinquent")
+        st.title(WELCOME_TITLE, anchor=False, text_alignment="center")
+        st.pills("Exemples de demandes", list(EXAMPLES), key="examples", on_change=_on_example,
+                 label_visibility="collapsed", disabled=st.session_state.busy, width="stretch", wrap=True)
+        st.chat_input(PLACEHOLDER, key="chat_text", on_submit=_on_chat_submit, disabled=st.session_state.busy)
+        st.caption("Le Supervisor coordonne ensuite les agents spécialisés : planning, budget, prestataires et rédaction.",
+                   text_alignment="center")
+
+
+def _banner():
+    if BANNER.exists():
+        with st.container(key="banner"):
+            st.image(str(BANNER), width="stretch", alt="Bannière : guirlande lumineuse, boule disco et coupes de champagne")
+
+
 def _chat():
     state = st.session_state
     conversation = state.conversation
+    if not conversation and not state.queued:
+        if state.notice:
+            st.error(state.notice)
+        _welcome()
+        return
     title = _escape(conversation["title"]) if conversation else NEW_TITLE
     with st.container(horizontal=True, vertical_alignment="center"):
         st.markdown("#### " + title)
@@ -456,20 +577,18 @@ def _chat():
     _input_bar(conversation)
 
     pending = pending_input(conversation)
-    if not conversation and not state.queued:
-        st.markdown("**Bienvenue !** Décris ton événement : type, ville, date, nombre de participants, "
-                    "budget éventuel… Le Supervisor coordonne ensuite les agents spécialisés.")
     if conversation:
         messages = conversation["messages"]
+        last = state.traces.get(conversation["conversation_id"])
         for index, message in enumerate(messages):
-            if index == len(messages) - 1 and message["role"] == "assistant":
-                _last_steps(conversation)
-            card = None
+            card, timeline = None, None
+            if index == len(messages) - 1 and message["role"] == "assistant" and last and last["steps"]:
+                timeline = last
             if (index == len(messages) - 1 and message["role"] == "assistant" and pending
                     and conversation["status"] == "waiting" and message["content"] == pending.get("content")):
                 card = {"plan_approval": "Plan à valider", "email_approval": "Brouillon à valider — aucun envoi",
                         "clarification": "Question du Supervisor"}.get(pending["kind"])
-            _message(message["role"], message["content"], card=card)
+            _message(message["role"], message["content"], card=card, timeline=timeline)
         if conversation["status"] == "running" and not state.queued:
             st.warning("Exécution non finalisée : seuls les éléments déjà sauvegardés sont disponibles. "
                        "Vous pouvez envoyer un nouveau message pour reprendre.")
@@ -488,8 +607,10 @@ def _chat():
 def render():
     """Point d'entrée de la vue ; appelé à chaque passage du script Streamlit.
 
-    Zone gauche : barre latérale native (fond légèrement teinté via .streamlit/config.toml).
-    Zone droite : toute la zone principale pour la conversation, saisie épinglée en bas.
+    Zone gauche : barre latérale native (bannière, puis navigation ; fond légèrement teinté
+    via .streamlit/config.toml).
+    Zone droite : la conversation avec la saisie épinglée en bas ; une nouvelle conversation
+    affiche la saisie au centre avec des exemples.
     """
     _init_state()
     st.html(STYLE)

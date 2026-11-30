@@ -70,7 +70,25 @@ def send(app, text):
 
 
 def chat_texts(app):
-    return [(message.name, "\n".join(block.value for block in message.markdown)) for message in app.chat_message]
+    """Conversation principale (vous / Supervisor), sans les bulles des agents du fil replié."""
+    texts = []
+    for message in app.chat_message:
+        if message.name not in ("user", "assistant"):
+            continue
+        nested = sum(len(inner.markdown) for inner in message.chat_message)
+        texts.append((message.name, "\n".join(block.value for block in list(message.markdown)[nested:])))
+    return texts
+
+
+def agent_timeline(app):
+    """Fil des agents : (agent, actions) ; une bulle = un seul bloc Markdown (nom puis actions)."""
+    timeline = []
+    for message in app.chat_message:
+        if message.name in ("user", "assistant"):
+            continue
+        assert len(message.markdown) == 1  # interligne serré : tout dans un seul bloc
+        timeline.append((message.name, message.markdown[0].value.split("  " + chr(10))[1:]))
+    return timeline
 
 
 def saved(directory):
@@ -116,10 +134,22 @@ def test_progress_steps_name_each_agent_from_real_trace_events():
     assert step("Supervisor", "OBSERV", "{...}") is None and step("Supervisor", "THINk", "...") is None
 
 
-def test_each_agent_has_its_own_color():
-    colors = {view.step_markdown((agent, "agit")).split("-badge")[0] for agent in view.AGENT_COLORS}
-    assert len(colors) == len(view.AGENT_COLORS)
-    assert view.step_markdown(("Supervisor", "analyse la demande")) == ":violet-badge[Supervisor] analyse la demande"
+def test_each_agent_has_its_own_color_and_icon():
+    agents = set(view.AGENT_LABELS.values())
+    assert set(view.AGENT_COLORS) == set(view.AGENT_ICONS) == agents
+    assert len(set(view.AGENT_COLORS.values())) == len(set(view.AGENT_ICONS.values())) == len(agents)
+
+
+def test_steps_are_grouped_by_speaking_agent_and_summarised_in_one_line():
+    steps = [["Supervisor", "analyse la demande"], ["Supervisor", "délègue au Planning Agent : date et horaires"],
+             ["Planning Agent", "reçoit sa mission"], ["Planning Agent", "calcule une date"],
+             ["Supervisor", "termine l'orchestration"]]
+    assert view.group_steps(steps) == [
+        ("Supervisor", ["analyse la demande", "délègue au Planning Agent : date et horaires"]),
+        ("Planning Agent", ["reçoit sa mission", "calcule une date"]),
+        ("Supervisor", ["termine l'orchestration"])]
+    assert view.timeline_label(steps, 11.6, False) == "Organisation terminée en 12 s · 2 agents · 5 étapes"
+    assert view.timeline_label(steps[:1], 0.2, True) == "Échec après 1 s · 1 agent · 1 étape"
 
 
 def test_history_is_sorted_by_last_modification():
@@ -179,12 +209,11 @@ def test_budget_steps_and_backend_amounts_are_displayed_verbatim(ui):
         "budgetary_agent : {'instruction': 'Répartir 10000'}",
         "decision_making_agent : {'instruction': 'x', 'category': 'venue'}"])
     send(ui.app, "Soirée à Namur, 100 personnes, budget 10 000 €")
-    steps = [block.value for block in ui.app.status[0].markdown]
-    assert steps == [":violet-badge[Supervisor] analyse la demande",
-                     ":violet-badge[Supervisor] délègue au Budgetary Agent : répartition du budget",
-                     ":violet-badge[Supervisor] délègue au Decision-Making Agent : recherche d'une salle",
-                     ":violet-badge[Supervisor] termine l'orchestration"]
-    assert ui.app.status[0].label == "Étapes de l'orchestration (4)"
+    assert agent_timeline(ui.app) == [("Supervisor", [
+        "analyse la demande", "délègue au Budgetary Agent : répartition du budget",
+        "délègue au Decision-Making Agent : recherche d'une salle", "termine l'orchestration"])]
+    status = ui.app.status[0]
+    assert status.label.startswith("Organisation terminée en ") and status.label.endswith(" · 1 agent · 4 étapes")
     assert "**Sous-total connu TTC :** 7 450,00 €" in chat_texts(ui.app)[-1][1]
 
 
@@ -192,8 +221,8 @@ def test_without_budget_no_budgetary_step(ui):
     ui.holder.orchestrator = FakeOrchestrator("Résultat consolidé.\nSalle : Le Hangar", actions=[
         "decision_making_agent : {'category': 'venue'}"])
     send(ui.app, "Soirée à Namur, 100 personnes")
-    steps = [block.value for block in ui.app.status[0].markdown]
-    assert not any("Budgetary" in step for step in steps) and saved(ui.directory)[0]["status"] == "completed"
+    steps = [action for _, actions in agent_timeline(ui.app) for action in actions]
+    assert steps and not any("Budgetary" in step for step in steps) and saved(ui.directory)[0]["status"] == "completed"
 
 
 # ##### Scénarios E et F — vrai Supervisor, LLM simulé #####
@@ -262,6 +291,9 @@ def test_writer_plan_and_email_approval_with_buttons(ui, real_supervisor, organi
     assert any("Plan à valider" in caption.value for caption in app.caption)
     app.button(key="approve_plan_approval").click().run()
     assert real_supervisor.seen[-1] == "writer agent"
+    timeline = agent_timeline(app)
+    writer = [actions for agent, actions in timeline if agent == "Writer Agent"]
+    assert writer and "soumet le brouillon à votre validation" in writer[0]
     assert any("Brouillon à valider" in caption.value for caption in app.caption)
     assert "Pouvez-vous nous envoyer un devis ?" in chat_texts(app)[-1][1]
     state = dao.load_conversation(cid, ui.directory)
@@ -329,7 +361,7 @@ def test_llm_error_or_invalid_output_is_readable_and_recoverable(ui, orchestrato
     ui.holder.orchestrator = orchestrator
     send(ui.app, "Une soirée")
     assert not ui.app.exception
-    assert ui.app.status[0].label.startswith("Étapes")
+    assert ui.app.status[0].label.startswith("Échec après")
     message = chat_texts(ui.app)[-1][1]
     assert "Exécution interrompue" in message and "sk-123" not in message
     entry = saved(ui.directory)[0]
@@ -405,3 +437,39 @@ def test_menu_deletes_only_after_confirmation(ui):
     assert chat_texts(app) == []  # la conversation active supprimée laisse un chat vide
     assert not any(button.key == "open_" + second["conversation_id"] for button in app.button)
     assert ui.factory.call_count == 2
+
+
+# ##### Nouvelle conversation : accueil centré #####
+
+def test_new_conversation_shows_banner_title_examples_and_centered_input(ui):
+    app = ui.app
+    assert view.BANNER.exists() and len(app.sidebar.image) == 1
+    assert len(app.main.image) == 1  # logo rond au-dessus du titre
+    assert [title.value for title in app.title] == ["Organiser votre événement"]
+    assert app.pills(key="examples").options == [label.split(": ", 1)[1] for label in view.EXAMPLES]
+    assert app.chat_input(key="chat_text").placeholder == view.PLACEHOLDER
+    assert len(app.main.chat_input) == 1  # saisie dans la page (au centre), pas épinglée en bas
+    assert ui.factory.call_count == 0
+
+
+def test_clicking_an_example_sends_it_as_first_message(ui):
+    label, request = next(iter(view.EXAMPLES.items()))
+    app = ui.app
+    app.pills(key="examples").set_value(label).run()
+    assert ui.holder.orchestrator.calls[0]["request"] == request
+    assert chat_texts(app) == [("user", request), ("assistant", "Voici le résultat")]
+    assert not app.title and len(app.sidebar.image) == 1  # bannière à gauche conservée, accueil masqué
+    assert len(app.chat_input) == 1 and len(app.main.chat_input) == 0  # saisie épinglée en bas
+    assert saved(ui.directory)[0]["title"] == request
+
+
+# ##### Logo de l'orchestrateur #####
+
+def test_round_logo_is_the_orchestrator_avatar_and_other_agents_keep_their_icons():
+    logo = view.round_logo()
+    assert view.LOGO.exists() and logo.size == (256, 256) and logo.mode == "RGBA"
+    assert logo.getpixel((0, 0))[3] == 0 and logo.getpixel((128, 6))[3] == 255  # disque, coins transparents
+    assert view.agent_avatar("Supervisor") is logo
+    assert view.agent_avatar("Planning Agent") == view.AGENT_ICONS["Planning Agent"]
+    assert view.bubble_markdown("Planning Agent", ["calcule une date", "rend son résultat"]) \
+        == ":blue[**Planning Agent**]  \ncalcule une date  \nrend son résultat"
