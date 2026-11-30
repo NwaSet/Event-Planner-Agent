@@ -9,3 +9,9 @@ secondaryBackgroundColor = "#E4E8EE"
 [theme.dark.sidebar]
 backgroundColor = "#1A1D23"
 secondaryBackgroundColor = "#252A32"
+
+# Sécurité (VULN-05) : l'interface n'a pas d'authentification. Elle n'écoute que sur cette
+# machine ; sinon, tout appareil du réseau local pourrait lire, renommer ou supprimer les
+# conversations, valider des plans ou des brouillons et lancer des appels LLM facturés.
+[server]
+address = "127.0.0.1"

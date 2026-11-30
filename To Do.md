@@ -1,3 +1,12 @@
+## Streamlit : consommation, verrouillage et sécurité — 30 novembre 2026
+
+- [x] **Cœur récupéré :** `chore/improveOrchestration` (`4ceafbf`, ex-`009e158`) déjà présent via `main` ; `git merge` sans changement, aucune modification de `model/`, `controller/`, `dao/`, `main.py`.
+- [x] **Sécurité (VULN-05) :** `server.address = "127.0.0.1"` dans `.streamlit/config.toml` ; explication dans le README. Vérifié : le serveur n'annonce plus d'URL réseau.
+- [x] **Consommation :** fonctions pures `message_usage`, `usage_summary`, `usage_cost`, `usage_rows`, `conversation_usage` ; bloc replié sous chaque réponse ayant `usage` (totaux, tableau par agent, coût « estimation, pas une facture » seulement si `total.cost` existe, identifiant de demande) ; cumul de la conversation dans « + ». Aucune formule de prix dans la vue ; le coût cumulé n'est affiché que si chaque demande en a un.
+- [x] **Verrouillage optimiste :** `is_conflict` ; sur « modifiée ailleurs », rechargement par `load_conversation` et avertissement, sans rejouer le message ni la validation. `rename_conversation` relit le fichier avant de sauvegarder et met à jour la copie active : compatible.
+- [x] **Dépendances :** `requirements.txt` converti de UTF-16 LE vers UTF-8 sans BOM, fins de ligne LF ; mêmes 29 versions, `numpy` retiré (aucun import dans le projet).
+- [x] **Tests :** 8 nouveaux cas dans `tests/test_streamlit_view.py` (consommation, cumul, anciens messages, conflit, validation non rejouée, renommage sous verrou) ; contrôle par mutation : 4 échecs quand la fonctionnalité est retirée.
+
 ## Interface Streamlit — 30 novembre 2026
 
 Nouvelle vue de présentation au-dessus du contrôleur existant ; aucune modification du backend, des agents, des prompts, des catalogues ni du DAO.
