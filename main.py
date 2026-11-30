@@ -23,6 +23,8 @@ def show_result(conversation):
     status = conversation["status"]
     color = "green" if status == "completed" else "red" if status == "error" else "yellow"
     trace.surrond(conversation["messages"][-1]["content"], STATUS_LABELS[status], color)
+    if "usage" in conversation["messages"][-1]:
+        trace.usage_table(conversation["messages"][-1]["usage"])
     state = conversation["event_data"]
     pending = state.get("workflow", state).get("pending_input")
     if pending and pending["kind"] in ("plan_approval", "email_approval"):

@@ -1,7 +1,7 @@
 import json
 
 from model import trace
-from model.llm import (chat, lire_arguments, message_assistant, tool_message,
+from model.llm import (chat, lire_arguments, message_assistant, tool_message, description_erreur,
                        tool_schema, count_llm_call, run_counters, ErreurLLM, SortieInterrompue)
 
 
@@ -169,6 +169,17 @@ class Agent:
                                     else "llm_error" if isinstance(error, ErreurLLM) else "invalid_output")
             return snapshot
 
+    def unexpected_arguments(self, nom_outil, arguments):
+        """Arguments hors schéma, hors compatibilité déclarée par la fonction (legacy_arguments)."""
+        schema = next((item for item in self.schemas if item["function"]["name"] == nom_outil), None)
+        function = self.fonctions.get(nom_outil)
+        if schema is None or function is None:
+            return []
+        allowed = set(schema["function"].get("parameters", {}).get("properties", {}))
+        legacy = getattr(function, "legacy_arguments", ())
+        allowed |= set(legacy) if isinstance(legacy, (tuple, list, set, frozenset)) else set()
+        return sorted(key for key in arguments if key not in allowed)
+
     def prepare_tool_batch(self, appels):
         """Point d'extension avant un lot d'outils ; les agents ordinaires n'annoncent aucune tâche."""
 
@@ -178,15 +189,20 @@ class Agent:
         arguments = lire_arguments(appel)
         trace.action(self.name, f"{nom_outil} : {arguments}")
 
+        unexpected = self.unexpected_arguments(nom_outil, arguments)
         if arguments.get("code") == "invalid_arguments":
             resultat = arguments
         elif nom_outil not in self.fonctions:
             resultat = {"error": f"Outil inconnu : {nom_outil}", "code": "unknown_tool"}
+        elif unexpected:
+            # Le schéma fait foi : aucun paramètre caché (par exemple task) ne peut détourner un outil.
+            resultat = {"error": f"Paramètres non autorisés pour {nom_outil} : {', '.join(unexpected)}",
+                        "code": "invalid_arguments"}
         else:
             try:
                 resultat = self.fonctions[nom_outil](**arguments)
             except Exception as erreur:  # on renvoie l'erreur au modèle au lieu de planter
-                resultat = {"error": f"Erreur pendant l'exécution de {nom_outil} : {erreur}",
+                resultat = {"error": f"Erreur pendant l'exécution de {nom_outil} : {description_erreur(erreur)}",
                             "code": "tool_execution_error"}
 
         if not isinstance(resultat, str):
@@ -194,10 +210,11 @@ class Agent:
         trace.observation(self.name, resultat)
         return resultat
 
-    def as_tool(self, nom_outil, description, *, handler=None, properties=None, required=None):
+    def as_tool(self, nom_outil, description, *, handler=None, properties=None, required=None, legacy_arguments=()):
         """
         Transforme cet agent en outil utilisable par un autre agent (pattern Supervisor).
         Renvoie un couple (fonction, schema), comme les autres outils.
+        legacy_arguments : anciens noms encore acceptés en plus du schéma (traces rejouées).
         """
         def delegate(demande=None, *, instruction=None, **kwargs):
             if instruction is not None:
@@ -207,6 +224,7 @@ class Agent:
             return handler(self, demande, **kwargs) if handler else self.run(demande)
 
         delegate.is_delegation = True
+        delegate.legacy_arguments = ("demande", *legacy_arguments)
 
         schema = tool_schema(nom_outil, description, properties or {
             "demande": {"type": "string",
