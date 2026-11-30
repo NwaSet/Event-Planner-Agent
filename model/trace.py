@@ -127,21 +127,34 @@ def usage_table(usage) -> None:
         return
     from rich.table import Table
 
-    priced = usage["total"]["cost"] is not None
+    def money(value):
+        return "n/d" if value is None else f"{value:.6f}"
+
+    total = usage["total"]
+    # Colonne de coût dès qu'un agent est chiffré (deux modèles : l'un peut l'être sans l'autre).
+    priced = total["cost"] is not None or any(stats.get("cost") is not None for stats in usage["agents"].values())
     table = Table(title="Consommation de la demande" + (f" {usage['demande']}" if usage.get("demande") else ""))
     columns = ["Agent", "Appels", "Tokens entrée", "Tokens sortie"] + (["Coût estimé ($)"] if priced else [])
     for column in columns:
         table.add_column(column, justify="left" if column == "Agent" else "right")
     for agent, stats in usage["agents"].items():
         table.add_row(agent, str(stats["calls"]), str(stats["prompt_tokens"]), str(stats["completion_tokens"]),
-                      *([f"{stats['cost']:.6f}"] if priced else []))
-    total = usage["total"]
+                      *([money(stats.get("cost"))] if priced else []))
     table.add_row("TOTAL", str(total["calls"]), str(total["prompt_tokens"]), str(total["completion_tokens"]),
-                  *([f"{total['cost']:.6f}"] if priced else []), style="bold")
+                  *([money(total["cost"])] if priced else []), style="bold")
     console.print(table)
-    if priced:
-        prices = usage["prices"]
-        console.print(f"[dim]Estimation avec {prices['input']:g} $ (entrée) et {prices['output']:g} $ (sortie) "
-                      f"par million de tokens ; ce n'est pas une facture.[/dim]")
+    prices = usage.get("prices") or {}
+    # Tarifs réellement appliqués : un par agent si disponible (deux modèles), sinon le tarif commun.
+    pairs = {(p.get("input"), p.get("output")) for p in (prices.get("by_agent") or {}).values()}
+    pairs = {pair for pair in pairs if None not in pair}
+    if not pairs and None not in (prices.get("input"), prices.get("output")):
+        pairs = {(prices["input"], prices["output"])}
+    if total["cost"] is not None:
+        rates = " ; ".join(f"{entree:g} $ (entrée) et {sortie:g} $ (sortie)" for entree, sortie in sorted(pairs))
+        console.print(f"[dim]Estimation avec {rates} par million de tokens ; ce n'est pas une facture.[/dim]")
+    elif priced:
+        console.print("[dim]Coût total non estimé : tarif manquant pour le modèle d'un agent "
+                      "(renseignez LLM_PRICE_INPUT_PER_M_AGENTS et LLM_PRICE_OUTPUT_PER_M_AGENTS dans .env).[/dim]")
     else:
-        console.print("[dim]Coût non estimé : renseignez LLM_PRICE_INPUT_PER_M et LLM_PRICE_OUTPUT_PER_M dans .env.[/dim]")
+        console.print("[dim]Coût non estimé : renseignez LLM_PRICE_INPUT_PER_M_ORCHESTRATOR et "
+                      "LLM_PRICE_OUTPUT_PER_M_ORCHESTRATOR (et _AGENTS pour un second modèle) dans .env.[/dim]")

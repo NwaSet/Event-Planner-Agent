@@ -17,6 +17,19 @@ def simulated_city_ranking(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def agents_follow_orchestrator(monkeypatch):
+    """Indépendance vis-à-vis du .env local : les agents reprennent la configuration de
+    l'orchestrateur, sauf si un test définit explicitement un second modèle."""
+    from model import llm
+
+    for name in ("BASE_URL_AGENTS", "API_KEY_AGENTS", "MODELE_AGENTS"):
+        monkeypatch.setattr(llm, name, "")
+    for name in ("PRIX_ENTREE_AGENTS", "PRIX_SORTIE_AGENTS"):
+        monkeypatch.setattr(llm, name, None)
+    monkeypatch.setattr(llm, "_clients", {})
+
+
+@pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     def blocked(*args, **kwargs):
         pytest.fail("Les tests ne doivent effectuer aucun appel réseau.")

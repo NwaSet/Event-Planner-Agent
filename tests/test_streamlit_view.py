@@ -621,3 +621,12 @@ def test_rename_respects_the_lock_and_keeps_the_active_copy_current(ui):
     send(app, "Ajoute un traiteur")  # la copie active a été remplacée par la version renommée
     assert ui.factory.call_count == 2 and not app.warning
     assert dao.load_conversation(cid, ui.directory)["title"] == "Soirée de Noël"
+
+
+def test_partial_cost_keeps_the_known_agent_costs_and_explains_the_missing_total():
+    usage = make_usage()
+    usage["agents"]["planning agent"]["cost"] = None  # second modèle sans tarif
+    usage["total"]["cost"] = None
+    assert view.usage_cost(usage) == "Coût total non estimé : tarif manquant pour le modèle d'un agent."
+    rows = view.usage_rows(usage)
+    assert rows[0]["Coût estimé (USD)"] == 0.0021 and rows[1]["Coût estimé (USD)"] is None

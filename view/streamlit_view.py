@@ -200,17 +200,24 @@ def usage_summary(usage):
             f"{_count(total.get('completion_tokens'))} tokens en sortie")
 
 
+def _agent_priced(usage):
+    """Au moins un agent chiffré : avec deux modèles, l'un peut avoir un tarif sans l'autre."""
+    return any(stats.get("cost") is not None for stats in (usage.get("agents") or {}).values())
+
+
 def usage_cost(usage):
     """Coût estimé sauvegardé, avec sa réserve ; None si aucun prix n'était configuré."""
     cost = usage["total"].get("cost")
     if cost is None:
+        if _agent_priced(usage):
+            return "Coût total non estimé : tarif manquant pour le modèle d'un agent."
         return None
     return f"Coût estimé : {cost:.6f} USD — estimation, pas une facture."
 
 
 def usage_rows(usage):
-    """Détail par agent (noms affichés comme dans le fil) ; colonne de coût seulement si le total est chiffré."""
-    priced = usage["total"].get("cost") is not None
+    """Détail par agent (noms affichés comme dans le fil) ; colonne de coût dès qu'un agent est chiffré."""
+    priced = usage["total"].get("cost") is not None or _agent_priced(usage)
     rows = []
     for agent, stats in (usage.get("agents") or {}).items():
         # Le journal garde les noms internes (« planning agent ») ; on affiche « Planning Agent ».

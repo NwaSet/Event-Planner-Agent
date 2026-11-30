@@ -75,7 +75,7 @@ Une nouvelle demande peut relancer Decision-Making pour la seule catégorie en e
 
 
 class Supervisor(Agent):
-    def __init__(self, max_iterations=25, max_llm_calls=24, max_delegations=18):
+    def __init__(self, max_iterations=25, max_llm_calls=40, max_delegations=18):
         super().__init__("Supervisor", PROMPT_SUPERVISOR, max_iterations=max_iterations)
         if any(type(value) is not int or value < 1 for value in (max_iterations, max_llm_calls, max_delegations)):
             raise ValueError("Les limites doivent être des entiers positifs.")
@@ -211,7 +211,7 @@ class Supervisor(Agent):
         finally:
             run_usage.reset(token)
             # L'identifiant relie ce bilan aux lignes du journal (python -m model.usage --demande).
-            self.last_usage = {"demande": llm.demande_en_cours, **summarize(usage, llm.PRIX_ENTREE, llm.PRIX_SORTIE)}
+            self.last_usage = {"demande": llm.demande_en_cours, **summarize(usage, llm.PRIX_ENTREE, llm.PRIX_SORTIE, price_for=llm.prix)}
 
     def _run_request(self, request, event_data, messages, interactive):
         self.event_details = {}
