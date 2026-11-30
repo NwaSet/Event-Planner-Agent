@@ -63,14 +63,52 @@ def select_filtered(file_name: str, citie: str, x: int = 5, *, cities=None) -> l
                             os.getenv("OVERPASS_KEY", "")))[:x]
 
 
+def overpass_endpoint(configured: str) -> str:
+    """URL réellement interrogée à partir de OVERPASS_URL.
+
+    - URL de base (« https://overpass-api.de/api ») : /interpreter est ajouté ;
+    - URL complète (« …/api/interpreter », avec ou sans « / » final) : gardée telle quelle ;
+    - URL MCP d'un fournisseur (« https://api.overpass.ch/v1/<clé>/mcp ») : ce serveur pour
+      assistants IA ne comprend pas l'Overpass QL ; l'interpréteur est au même niveau
+      (« …/v1/<clé>/interpreter »). Ajouter /interpreter après /mcp donnait une erreur 404.
+    La requête (?…) éventuelle est conservée.
+    """
+    url = urlsplit(configured.strip())
+    path = url.path.rstrip("/")
+    if path.endswith("/mcp"):
+        path = path[:-len("/mcp")]
+    if not path.endswith("/interpreter"):
+        path += "/interpreter"
+    return urlunsplit(url._replace(path=path))
+
+
+# Segment de chemin qui ressemble à une clé : long et alphanumérique (avec un chiffre dès 16 caractères).
+_SECRET_SEGMENT = re.compile(r"^(?:(?=.*\d)[A-Za-z0-9_\-]{16,}|[A-Za-z0-9_\-]{24,})$")
+
+
+def masked_url(url: str) -> str:
+    """URL lisible dans les journaux : identifiants, segments ressemblant à une clé et requête masqués."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.port:
+        host += f":{parts.port}"
+    path = "/".join("***" if _SECRET_SEGMENT.match(segment) else segment for segment in parts.path.split("/"))
+    return urlunsplit((parts.scheme, host, path, "***" if parts.query else "", ""))
+
+
+def _trace_endpoint(configured, endpoint):
+    from model import trace  # import local : la géographie reste utilisable sans l'affichage Rich
+
+    note = (" (URL MCP de OVERPASS_URL remplacée par l'interpréteur Overpass ; corrigez le .env)"
+            if urlsplit(configured.strip()).path.rstrip("/").endswith("/mcp") else "")
+    trace.tracer("Overpass", "INFO", f"URL effective : {masked_url(endpoint)}{note}")
+
+
 @lru_cache(maxsize=128)
 def _rank_cities(citie, cities, endpoint, api_key):
     # requests n'ajoute pas /interpreter à l'URL de base du serveur.
-    url = urlsplit(endpoint)
-    path = url.path.rstrip("/")
-    if not path.endswith("/interpreter"):
-        path += "/interpreter"
-    endpoint = urlunsplit(url._replace(path=path))
+    configured, endpoint = endpoint, overpass_endpoint(endpoint)
+    _trace_endpoint(configured, endpoint)
 
     names = set((*cities, citie))
 
