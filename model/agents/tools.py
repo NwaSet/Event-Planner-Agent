@@ -324,6 +324,30 @@ def get_next_day(day: str, from_date: str | None = None) -> str | dict:
         return _error("date_error", f"Calcul de date impossible : {error}")
 
 
+WEATHER_HORIZON_DAYS = 16  # prévisions Open-Meteo : aujourd'hui inclus
+
+
+def upcoming_dates(today: str, weekday: str | None = None, weeks: int = 4) -> dict[str, str]:
+    """Prochaines occurrences calculées en Python (le modèle n'a plus à les chercher une par une).
+
+    Sans jour imposé : vendredis et samedis des `weeks` prochaines semaines ; sinon ce jour-là.
+    Format compact {"2026-12-04": "fri", …} : le contexte de Planning reste petit.
+    """
+    days = [weekday.strip().casefold()] if isinstance(weekday, str) and weekday.strip().casefold() in DAYS \
+        else ["friday", "saturday"]
+    dates, reference = {}, today
+    for _ in range(weeks):
+        week = sorted((get_next_day(day, reference), day) for day in days)
+        dates.update((value, day[:3]) for value, day in week)
+        reference = max(value for value, _ in week)
+    return dates
+
+
+def weather_available_until(today: str) -> str:
+    """Dernier jour pour lequel get_meteo peut renvoyer une prévision."""
+    return (date.fromisoformat(today) + timedelta(days=WEATHER_HORIZON_DAYS - 1)).isoformat()
+
+
 WEATHER_FIELDS = {
     "temperature_min": "temperature_2m_min",
     "temperature_max": "temperature_2m_max",
@@ -343,7 +367,7 @@ def get_meteo(day: str, city: str) -> dict:
         if not isinstance(city, str) or not city.strip():
             return _error("invalid_city", "La ville doit être une chaîne non vide.")
         days_ahead = (event_date - date.today()).days
-        if not 0 <= days_ahead < 16:
+        if not 0 <= days_ahead < WEATHER_HORIZON_DAYS:
             return _error("forecast_unavailable", "Prévisions indisponibles : date passée ou au-delà des 16 jours (aujourd'hui inclus).")
         geo = requests.get(
             "https://geocoding-api.open-meteo.com/v1/search",

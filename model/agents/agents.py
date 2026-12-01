@@ -26,7 +26,9 @@ def create_planning_agent() -> Agent:
     return Agent(
         name = "planning agent",
         instructions = PROMPT_PLANNING,
-        tools= [(get_meteo, SCHEMA_METEO), (get_next_day, SCHEMA_NEXT_DAY)]
+        tools= [(get_meteo, SCHEMA_METEO), (get_next_day, SCHEMA_NEXT_DAY)],
+        # Un éventuel calcul de date puis une consultation météo suffisent : au-delà, réponse exigée.
+        max_tool_rounds = 2,
     )
 
 def create_decision_making_agent() -> Agent:

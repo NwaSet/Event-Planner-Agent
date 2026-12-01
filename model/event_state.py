@@ -630,7 +630,10 @@ class EventRun:
     def get_planning_context(self):
         req = self.event_data["requirements"]
         fields = ("date", "weekday", "planning", "city", "music_end", "preferences")
-        context = {"requirements": {key: req[key] for key in fields if key in req}, "today": self.today}
+        context = {"requirements": {key: req[key] for key in fields if key in req}, "today": self.today,
+                   # Dates calculées par Python : plus de recherche jour par jour avec get_next_day.
+                   "calendar": tools.upcoming_dates(self.today, req.get("weekday")),
+                   "weather_available_until": tools.weather_available_until(self.today)}
         previous = next((item["result"] for item in reversed(self.event_data["workflow"]["decision_archive"])
                          if item["task"] == "planning"), None)
         if previous:

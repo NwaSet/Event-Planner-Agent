@@ -6,10 +6,13 @@ from model.llm import (chat, lire_arguments, message_assistant, tool_message, de
 
 
 class Agent:
-    def __init__(self, name, instructions, tools=None, max_iterations=10):
+    def __init__(self, name, instructions, tools=None, max_iterations=10, max_tool_rounds=None):
         self.name = name
         self.instructions = instructions
         self.max_iterations = max_iterations
+        # Nombre maximal de tours d'outils ; ensuite les outils sont retirés et la réponse finale
+        # est exigée (None = seulement max_iterations). Évite les recherches en boucle.
+        self.max_tool_rounds = max_tool_rounds
         tools = tools or []
         # nom de l'outil -> fonction Python à exécuter
         self.fonctions = {schema["function"]["name"]: fonction for fonction, schema in tools}
@@ -37,15 +40,18 @@ class Agent:
         observations = []
         corrections = 0
         stagnant = 0
+        tool_rounds = 0
         reason = "Limite d'itérations atteinte."
         allow_final = True
         self.last_status = "running"
         self.last_reason = ""
         self.last_error_code = None
         for _ in range(self.max_iterations):
+            tools_exhausted = self.max_tool_rounds is not None and tool_rounds >= self.max_tool_rounds
             try:
                 count_llm_call()
-                message = chat(messages, tools=None if compact_output and corrections else self.schemas or None, agent=self.name)
+                message = chat(messages, tools=None if (compact_output and corrections) or tools_exhausted
+                               else self.schemas or None, agent=self.name)
             except SortieInterrompue as error:
                 reason = str(error)
                 self.last_error_code = "interrupted_output"
@@ -138,6 +144,14 @@ class Agent:
             if stagnant >= 2:
                 reason = "Arrêt : appels répétés sans information nouvelle."
                 break
+            tool_rounds += 1
+            if self.max_tool_rounds is not None and tool_rounds == self.max_tool_rounds:
+                # Budget d'outils épuisé : plus aucun outil n'est proposé au prochain appel.
+                trace.tracer(self.name, "INFO", f"Budget d'outils atteint ({tool_rounds} tours) : réponse finale exigée.",
+                             code="tool_budget")
+                messages.append({"role": "user", "content":
+                    "Tool budget reached: do not call any more tools. Return the final answer now, "
+                    "using only the observations above."})
 
         # Le bilan Python du Supervisor est déjà validé : aucune réécriture LLM.
         # Un spécialiste sans bilan conserve son dernier tour de restitution.
