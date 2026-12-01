@@ -27,10 +27,10 @@ Academic prototype of a **multi-agent AI system** that helps organise an event i
 ## 1. Features
 
 - **Natural-language requests** such as *"Organise une soirée à Namur pour 100 personnes avec un budget de 10 000 €."*
-- **Five LLM agents**: a Supervisor (orchestrator) and four specialists (Planning, Budgetary, Decision-Making, Writer), each with its own system prompt, tools and output contract.
-- **Python control layer**: every specialist output is validated (dates, budget shares, catalogue IDs); amounts and the final summary are computed by Python, never by the LLM.
-- **Real tools**: weather forecasts (Open-Meteo) and commune geolocation for the nearest compatible offer (Overpass / OpenStreetMap).
-- **Human in the loop**: the plan must be approved before any email is drafted, then the exact draft must be approved or refused.
+- **Five LLM agents**: a Supervisor (orchestrator) and four specialists (Planning, Budgetary, Decision-Making, Writer), each with its own system prompt and output contract; every specialist except Budgetary also has its own tools.
+- **Python control layer**: specialist outputs are validated (dates, budget shares, catalogue IDs; a requested summary is only checked as non-empty); amounts are computed by Python, and once actions were taken the final summary is written by Python, never by the LLM.
+- **Real tools**: weather forecasts (Open-Meteo) and commune geolocation to find the nearest compatible offer (Overpass / OpenStreetMap).
+- **Human in the loop** for emails: the plan must be approved before an email is drafted, then the exact draft must be approved or refused.
 - **Persistent conversations**: each event is a JSON file that can be reopened, revised (*"finalement nous serons 150"*) and continued later.
 - **Two interfaces** sharing the same conversations: a Streamlit chat with a live agent trace panel, and a Rich terminal.
 - **Cost tracking**: tokens per agent and per request, with an estimated cost from configurable rates.
@@ -39,7 +39,7 @@ Academic prototype of a **multi-agent AI system** that helps organise an event i
 
 ## 2. Installation
 
-Requirements: **Python 3.10 or later** (developed with 3.12), Git, and an API key for an OpenAI-compatible LLM provider (OpenRouter in the examples; a local Ollama server also works).
+Requirements: **Python 3.11 or later** (developed with 3.12; the pinned Streamlit version requires 3.11), Git, and an API key for an OpenAI-compatible LLM provider (OpenRouter in the examples; a local Ollama server also works).
 
 ```bash
 git clone https://github.com/NwaSet/Event-Planner-Agent.git
@@ -61,18 +61,19 @@ Then edit `.env`. **Never commit `.env` or an API key** (`.env` is ignored by Gi
 | Variable | Required | Purpose |
 |---|---|---|
 | `LLM_BASE_URL_ORCHESTRATOR` | yes | OpenAI-compatible endpoint of the Supervisor model, e.g. `https://openrouter.ai/api/v1` |
-| `LLM_API_KEY_ORCHESTRATOR` | yes (except local server) | API key of that provider |
-| `LLM_MODEL_ORCHESTRATOR` | yes | Supervisor model, e.g. `anthropic/claude-sonnet-5.5` |
-| `LLM_BASE_URL_AGENTS`, `LLM_API_KEY_AGENTS`, `LLM_MODEL_AGENTS` | no | Model of the four specialists. Each empty value reuses the orchestrator value. |
+| `LLM_API_KEY_ORCHESTRATOR` | yes (except a local server) | API key of that provider |
+| `LLM_MODEL_ORCHESTRATOR` | yes | Supervisor model identifier at that provider, e.g. `anthropic/claude-sonnet-5.5` on OpenRouter |
+| `LLM_BASE_URL_AGENTS`, `LLM_MODEL_AGENTS` | no | Endpoint and model of the four specialists; when empty, the orchestrator values are used |
+| `LLM_API_KEY_AGENTS` | no | Key of the agents' provider; when empty, the orchestrator key is used **only if the agents use the same URL** |
 | `LLM_PRICE_INPUT_PER_M_ORCHESTRATOR`, `LLM_PRICE_OUTPUT_PER_M_ORCHESTRATOR` | no | Indicative prices (USD per million tokens) of the Supervisor model |
-| `LLM_PRICE_INPUT_PER_M_AGENTS`, `LLM_PRICE_OUTPUT_PER_M_AGENTS` | no | Indicative prices of the agents' model |
+| `LLM_PRICE_INPUT_PER_M_AGENTS`, `LLM_PRICE_OUTPUT_PER_M_AGENTS` | no | Indicative prices of the agents' model; when empty, the orchestrator prices are used only if the agents use the same model and URL |
 | `OVERPASS_URL` | yes for the nearest-commune search | Overpass endpoint (see [section 7](#7-tools-and-external-services)) |
 | `OVERPASS_KEY` | no | Sent as the `X-API-Key` header |
 
 Notes:
 
-- Use **one exact model identifier** per profile and a model that supports tool calls. A router such as `openrouter/free` answers with a different model on every call, so runs and costs cannot be compared.
-- The orchestrator key is reused by the agents **only when they use the same URL**: it is never sent to another provider. A different `LLM_BASE_URL_AGENTS` needs its own `LLM_API_KEY_AGENTS` (except a local server).
+- Use **one exact model identifier** per profile, and a model that supports tool calls. A router such as `openrouter/free` answers with a different model on every call, so runs and costs cannot be compared.
+- The orchestrator key is never sent to another provider: a different `LLM_BASE_URL_AGENTS` needs its own `LLM_API_KEY_AGENTS` (except a local server such as Ollama).
 - The former names `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are still accepted for the orchestrator.
 - In `.env`, an inline comment needs a space before `#` (`LLM_MODEL_AGENTS=x  # comment`); otherwise the comment becomes part of the value.
 
@@ -86,13 +87,13 @@ Notes:
 streamlit run streamlit_app.py
 ```
 
-The interface opens on **http://127.0.0.1:8501** (local access only, see [section 11](#11-security-and-privacy)).
+The interface opens on **http://127.0.0.1:8501** (Streamlit's default port; the address is restricted to this machine, see [section 11](#11-security-and-privacy)).
 
-- **Left panel**: banner, *Nouvelle conversation*, and the saved conversations (most recently modified first). The **⋯** menu renames or deletes a conversation (deletion asks for confirmation).
+- **Left panel**: banner, *Nouvelle conversation*, and the saved conversations, most recently modified first. The **⋯** menu renames or deletes a conversation (deletion asks for confirmation).
 - **New conversation**: logo, title *Organiser votre événement*, clickable example requests and a centred input field.
-- **Conversation**: user and Supervisor messages. While a request runs, the **trace panel** shows each agent in its own bubble with its icon, what it is doing, and the **tokens consumed live** (see [section 10](#10-traces-logs-and-costs)). When the request ends, the trace collapses into one line (`Organisation terminée en 14 s · 3 agents · 12 étapes · 23 450 tokens`) above the answer; clicking it reopens the details.
+- **Conversation**: user and Supervisor messages. While a request runs, the **trace panel** shows each agent in its own bubble (round logo for the Supervisor, an icon for each specialist), what it is doing, and the **tokens consumed live** (see [section 10](#10-traces-logs-and-costs)). When the request ends, the trace collapses into one line above the answer, for example `Organisation terminée en 14 s · 3 agents · 12 étapes · 23 450 tokens`; clicking it reopens the details.
 - **Approvals**: *Approuver* / *Refuser* buttons for the plan and the email draft; a clarification or a requested change is typed in the input field.
-- **+ button** (left of the input): conversation-wide consumption, truncated traces of the last request and the saved event state.
+- **+ button**: in an open conversation, the button left of the input shows the conversation-wide consumption, the truncated traces of the last request and the saved event state.
 
 Opening a conversation never calls a model. The active conversation is kept in the URL (`?c=<id>`), so a reload reopens it.
 
@@ -103,19 +104,22 @@ python main.py                    # Windows: opens a new console window
 python main.py --current-console  # stay in the current terminal
 ```
 
-Menu: `1` new conversation, `2` history (read, then continue a conversation), `3` quit. In a conversation, the `Vous >` prompt accepts follow-up messages; `Quitter` or an empty line returns to the menu. History works without any API key. Exit codes: `0` success or waiting for an answer, `2` partial or refused, `1` configuration, execution or storage error, `130` interruption.
+- **Menu**: `1` new conversation (the first request is typed after `Votre événement >`), `2` history (sorted by creation date; read a conversation, then continue it), `3` quit.
+- **In a conversation**: the `Vous >` prompt accepts follow-up messages; `Quitter` or an empty line returns to the menu.
+- **Without a key**: history works without any API key.
+- **Exit codes**: `0` success or waiting for an answer, `2` partial or refused result (an LLM or provider error during the turn also gives a partial result), `1` configuration, saved-state or storage error, `130` interruption.
 
 ### Demo scenario
 
 ```text
-Vous > Organise une soirée à Namur pour 100 personnes avec un budget de 10 000 €.
+Votre événement > Organise une soirée à Namur pour 100 personnes avec un budget de 10 000 €.
        → Budgetary splits the budget, Planning proposes a date, Decision-Making selects
          a venue, a caterer and a technical provider; Python prints the costed summary.
 Vous > Rédige un email pour demander un devis au traiteur.
        → The consolidated plan is shown for approval.
-Vous > oui                                 (or the "Approuver le plan" button)
+Vous > oui                                 (Streamlit: "Approuver le plan")
        → Writer prepares the draft, shown for approval.
-Vous > oui                                 (or "Approuver ce brouillon")
+Vous > oui                                 (Streamlit: "Approuver ce brouillon")
        → The exact draft is stored as approved. Nothing is sent.
 Vous > Finalement nous serons 150.
        → Only the decisions affected by the new headcount are reopened.
@@ -163,6 +167,7 @@ Event-Planner-Agent/
 │   ├── usage.py               # Tokens and estimated cost per request; offline report
 │   ├── trace.py               # Trace events (terminal display + UI listener)
 │   └── agents/
+│       ├── __init__.py        # create_all_agents()
 │       ├── agents.py          # Construction of the four specialists
 │       ├── prompt.py          # Specialist system prompts
 │       ├── tools.py           # Catalogue searches, dates, weather, ask_user
@@ -177,9 +182,10 @@ Event-Planner-Agent/
 │   └── logs/                  # LLM call log (ignored by Git)
 ├── assets/                    # Banner and logo of the Streamlit interface
 ├── .streamlit/config.toml     # Theme and local-only server address
-├── tests/                     # 26 test files, mocked LLM and network
-├── .env.example
-└── requirements.txt
+├── tests/                     # 26 test files, conftest.py (network blocked) and fixtures/ (recorded traces)
+├── .env.example               # Configuration template, without keys
+├── requirements.txt
+└── LICENSE
 ```
 
 ---
@@ -188,14 +194,14 @@ Event-Planner-Agent/
 
 | Agent | Responsibility | Tools | Output (validated by Python) |
 |---|---|---|---|
-| **Supervisor** (`model/event_orchestrator.py`) | Understands the request, records constraints, decides which specialist works and when, asks for clarification | `planning_agent`, `budgetary_agent`, `decision_making_agent(category)`, `writer_agent`, `revise_event`, `clarify` | Tool calls; the final answer is the Python summary |
-| **Planning** | Date and start/end times | `get_next_day`, `get_meteo` (budget: 2 tool rounds) | `{"start": "YYYY-MM-DDTHH:MM", "end": "…"}`, future date, imposed day/date kept |
-| **Budgetary** | Splits the budget between venue, catering and provider | none | `{"venue": 0.4, "catering": 0.3, "provider": 0.3}`, shares summing to 1 |
+| **Supervisor** (`model/event_orchestrator.py`) | Understands the request, records constraints, decides which specialist works and when, asks for clarification | `planning_agent`, `budgetary_agent`, `decision_making_agent(category)`, `writer_agent`, `revise_event`, `clarify` | Tool calls. After actions, the answer shown is the Python summary; a simple question with no action is answered directly by the LLM from the saved state |
+| **Planning** | Date and start/end times | `get_next_day`, `get_meteo` (budget: 2 tool rounds) | `{"start": "YYYY-MM-DDTHH:MM", "end": "…"}`; not in the past (strictly future unless a date or times are imposed); imposed day, date and times kept |
+| **Budgetary** | Splits the budget between venue, catering and provider | none | `{"venue": …, "catering": …, "provider": …}`: all three keys, shares between 0 and 1, categories not requested set to 0, sum 1 (0 if no category is requested) |
 | **Decision-Making** | Chooses one offer among the candidates prepared by Python (one category per delegation) | catalogue search of that category | `{"id"}`, `{"id", "formula_id"}` or `{"id", "kit_id"}`, which must belong to the candidates shown |
-| **Writer** | Drafts an email or a summary from the selected data only | `ask_user` (approval of the exact draft) | The approved text, stored unchanged |
+| **Writer** | Drafts an email or a summary from the selected data only | `ask_user` (approval of the exact draft) | Email: the approved text, stored unchanged. Summary: stored without approval |
 
 - All agents share the same **ReAct loop** (`Agent._run`): call the model, execute the requested tools, observe, repeat until a final answer.
-- Specialists are exposed to the Supervisor as tools with **`Agent.as_tool()`**. Their only argument is `instruction` (plus `category` for Decision-Making). Python injects the relevant context, so an agent never receives the whole conversation.
+- Specialists are exposed to the Supervisor as tools with **`Agent.as_tool()`**: their schema has a single `instruction` argument (plus `category` for Decision-Making). Python injects the relevant context, so an agent never receives the whole conversation.
 - A specialist may answer `{"error": "…"}` when a task is impossible, for example when no offer satisfies the constraints. The result is then recorded as an explicit conflict, never replaced by a Python choice.
 
 ---
@@ -209,9 +215,13 @@ Event-Planner-Agent/
   - validation of every output ;
   - recalculation of costs ;
   - invalidation of incompatible choices after a revision ;
-  - the two approvals.
+  - the approvals.
 
-**Context given to the Supervisor**: the current request, today's date, requirements, valid decisions (IDs and names), calculated costs, task statuses and any pending question. Earlier messages are not replayed: the event state replaces the history.
+**Context given to the Supervisor.**
+- **Always**: the current request, today's date, requirements, planning, budget allocation, valid decisions (IDs and names), calculated costs, task statuses, the kind of pending input (not its text), plan approval and document metadata.
+- **After a clarification**: the answered question and the initial request.
+- **On demand**: the detailed rows and costs are added when the request asks about prices or details (prix, détail, formule, kit…).
+- **Never**: earlier messages are not replayed. The event state replaces the history.
 
 **Stop conditions and limits** (values used by the application, `create_orchestrator()`):
 
@@ -226,15 +236,16 @@ Event-Planner-Agent/
 | Stagnation | stop after 2 tool rounds without new information |
 | Repair of an invalid output | 1 correction |
 | Decision-Making output | 2,048 tokens maximum; JSON mode and low reasoning effort on OpenRouter |
-| LLM request timeout | 120 s; HTTP 429 retried after 2, 5, 10, 20, 30, 60 s; HTTP 5xx retried once |
+| LLM request timeout | 120 s; HTTP 429 retried after 2, 5, 10, 20, 30, 60 s; HTTP 5xx retried once after 2 s |
+| Other timeouts | Open-Meteo 10 s per request; Overpass 45 s (30 s server-side query limit) |
 
-A turn also ends as soon as every announced task is settled or a human answer is awaited. When a limit is reached, the user gets a partial result that names the unresolved tasks (*"Résultat partiel. Limite globale d'appels LLM atteinte."*). Every decision already validated is saved.
+A turn ends when every announced task is settled and no retryable task remains, or when a human answer is awaited. When a limit is reached, the user gets a partial result that names the unresolved tasks (*"Résultat partiel. Limite globale d'appels LLM atteinte."*). Every decision already validated is saved.
 
 **Malformed outputs.**
-- Invalid tool arguments, unknown tools and hidden parameters are refused with a structured error the model can read.
-- A specialist answer may contain reasoning before its JSON object: Python keeps the final ```json block or the object ending the answer, never an object in the middle of the text.
+- Invalid tool arguments and unknown tools are refused with a structured error the model can read. Parameters outside the schema are refused too, except a few declared legacy names kept for recorded traces (`demande`, `requirements`, `tasks`, `document_kind`).
+- A specialist answer may contain reasoning before its JSON object. Python keeps the last fenced ``` block (the `json` label is optional) or, failing that, the object that ends the answer; it never takes an object from the middle of the text.
 - An answer that is still invalid gets one correction request, then the task is marked `invalid_output`.
-- A truncated answer (`finish_reason=length`) gets one compact repair attempt.
+- A truncated answer (`finish_reason=length`) from Decision-Making gets one compact repair attempt when candidates were proposed; otherwise, and for the other agents, the task fails as `interrupted_output`.
 
 ---
 
@@ -245,25 +256,31 @@ A turn also ends as soon as every announced task is settled or a human answer is
 | Catalogue search (`get_venues`, `get_caterers`, `get_providers`) | Decision-Making | Fictional JSON catalogues | No (read only) |
 | `get_next_day` | Planning | Local date calculation | No |
 | `get_meteo` | Planning | **Real HTTP**: Open-Meteo geocoding and forecast (16-day horizon) | No |
-| Nearest commune (`model/geography.py`) | Python, before the search | **Real HTTP**: Overpass, then straight-line (haversine) distance | No |
-| `ask_user` | Writer | Human approval, stored as pending state | No: nothing is sent |
+| Nearest commune (`model/geography.py`) | Python, during the search | **Real HTTP**: Overpass, then straight-line (haversine) distance | No |
+| `ask_user` | Writer | Human approval of an email, stored as pending state | No: nothing is sent |
 | `revise_event`, `clarify` | Supervisor | Local state change | Reversible by a new revision |
 | Conversation deletion | User (Streamlit) | Local file | **Yes**, after confirmation |
 
 **Search rules.**
 - Capacity, known budget, event type, music end time and explicitly required equipment are **mandatory filters**. Preferences such as *"extérieur si possible"* remain qualitative criteria for the agent.
 - Decision-Making sees at most 5 candidates (10 on request), never the full catalogue.
-- If the requested commune has no compatible offer, the nearest compatible commune is used (straight-line distance, not a driving distance).
+- If the requested commune has no compatible offer, Python calls Overpass and uses the nearest compatible commune (straight-line distance, not a driving distance). This fallback is not applied when the commune is imposed (`location_scope=city`); with `province_fallback`, the search stays in the province.
 - After a venue is chosen, caterer, provider and weather searches use the venue's commune.
+- Overpass rankings are cached per process (128 entries).
+
+**Weather.** Planning's `get_meteo` goes through Python first:
+- it is sent to Open-Meteo only for the requested city or a commune of the catalogues (otherwise `unknown_city`), and the venue's commune is used once a venue is chosen ;
+- each city and date is queried once: the observation is saved with the event (`results.weather`) and reused ;
+- a date outside the 16-day horizon returns `forecast_unavailable`.
 
 **`OVERPASS_URL`** accepts:
 - a base URL (`https://overpass-api.de/api`) ;
 - a full interpreter URL (`…/api/interpreter`) ;
 - a provider URL with a key in its path (`https://api.overpass.ch/v1/<key>/`). An MCP endpoint (`…/v1/<key>/mcp`) is mapped to the interpreter at the same level.
 
-The effective URL is written to the trace with keys masked. Overpass errors are reported explicitly, without the URL. A city name outside the catalogues must be spelled exactly, accents included (*Écaussinnes*).
+The effective URL is written to the trace with keys masked. Overpass errors are reported explicitly, without the URL. A city name outside the catalogues must match a Belgian OpenStreetMap place name (`name`, `name:fr` or `name:nl`) with its exact accents; case is ignored (*Écaussinnes* works, *Ecaussinnes* does not).
 
-**Planning calendar.** Python gives Planning the next Fridays and Saturdays (or the requested weekday) and the last date with a weather forecast. Planning therefore no longer searches dates one by one, and never asks for a forecast outside the horizon.
+**Planning calendar.** Python gives Planning the next Fridays and Saturdays (or the requested weekday) and the last date with a forecast. Planning therefore no longer searches dates one by one, and its prompt tells it not to ask for a forecast after that date.
 
 ---
 
@@ -273,11 +290,11 @@ The effective URL is written to the trace with keys masked. Overpass errors are 
 
 | File | Content |
 |---|---|
-| `data/venues.json` | 150 venues in 22 communes: capacity, day/evening price (TTC), space type, compatible event types, equipment, music end time |
+| `data/venues.json` | 150 venues in 22 communes: capacity, day and evening rental prices (TTC), space type, compatible event types, equipment, music end time |
 | `data/caterers.json` | 100 caterers, 322 formulas: service type, complete meal or not, capacity, price per person (TTC), dietary options |
 | `data/providers.json` | 40 technical providers, 240 kits: sound, light and video levels (`absent < basique < standard < bon < excellent`), price (TTC) |
 
-All prices are fictional final prices including VAT. The total adds the venue price, the meal price × headcount and the kit price. Availability is never checked.
+All prices are fictional final prices including VAT. The total adds the venue rental, the meal price × headcount and the kit price. Without a rental period, the venue is priced at the **day rate**; the summary says so and also gives the evening rate. Availability is never checked.
 
 ### Shared state and memory
 
@@ -291,15 +308,15 @@ All prices are fictional final prices including VAT. The total adds the venue pr
 
 ### Conversation files
 
-One UTF-8 JSON file per conversation: `data/conversations/<32-hex id>.json`, ignored by Git.
+One UTF-8 JSON file per conversation: `data/conversations/<32-hex id>.json`, ignored by Git. Example with illustrative values (the real `usage` object also holds `models`, `prices` and `estimate`):
 
 ```json
 {
   "schema_version": 1,
   "conversation_id": "0123456789abcdef0123456789abcdef",
-  "title": "Organise une soirée à Namur pour 100 personnes…",
-  "created_at": "2026-11-30T21:00:00+00:00",
-  "updated_at": "2026-11-30T21:02:05+00:00",
+  "title": "Organise une soirée à Namur pour 100 personnes avec un budget de 10 000 €.",
+  "created_at": "2026-11-30T21:00:00.123456+00:00",
+  "updated_at": "2026-11-30T21:02:05.654321+00:00",
   "status": "completed",
   "messages": [
     {"role": "user", "content": "Organise une soirée à Namur…"},
@@ -310,7 +327,9 @@ One UTF-8 JSON file per conversation: `data/conversations/<32-hex id>.json`, ign
 }
 ```
 
+- **Title**: the first request, cut to 77 characters + `...` beyond 80. Timestamps are UTC ISO 8601 (with microseconds when non-zero).
 - **Status**: `running`, `completed`, `partial`, `waiting` (a human answer is expected), `refused`, `error` or `interrupted`.
+- **`event_details`**: kept for older files; always saved empty now.
 - **Writing**: atomic (temporary file, `fsync`, replace). The request is saved with status `running` before any LLM call.
 - **Optimistic locking**: a copy older than the file is refused before any LLM call. Streamlit then reloads the conversation and warns, without replaying the message or the approval.
 - **Path checks**: IDs cannot contain a path, and symbolic links are refused.
@@ -322,7 +341,7 @@ from dao.conversation_dao import list_conversations, load_conversation
 conversation = run_conversation("Organise une soirée à Namur.")        # calls the models
 saved = load_conversation(conversation["conversation_id"])            # read only
 saved = continue_conversation(saved, "Ajoute un traiteur.")           # calls the models
-history = list_conversations()      # {"conversations": [...], "errors": [...]}
+history = list_conversations()      # {"conversations": [...], "errors": [...]}, newest creation first
 ```
 
 All these functions accept an optional `directory` argument (used by the tests).
@@ -333,13 +352,14 @@ All these functions accept an optional `directory` argument (used by the tests).
 
 | Control point | What the user decides | On refusal |
 |---|---|---|
-| **Plan approval**, before any email | The consolidated plan (date, venue, caterer, provider, costs) | No email is drafted; the plan is kept and can be revised |
-| **Draft approval** | The exact email text | The draft is stored as refused; nothing is sent |
-| **Clarification** | Answers a question of the Supervisor | The answer becomes the next turn |
+| **Plan approval**, before an email is drafted | The consolidated plan (date, venue, caterer, provider, costs) | No email is drafted; the plan is kept and can be revised |
+| **Draft approval** (emails) | The exact email text | The draft is stored as refused; nothing is sent |
+| **Clarification** | Answers a question of the Supervisor, or of Python when an email recipient is ambiguous | The answer becomes the next turn |
 | **Conversation deletion** (Streamlit) | Confirms the deletion | Nothing is deleted |
 
-- A *oui*/*non* answer to a draft, and a refusal of the plan, are handled entirely in Python, without any LLM call.
-- Approving the plan starts Writer.
+- Approvals are answered by *oui* / *non* (also `o`, `yes`, `y` / `n`, `no`; a final `.` or `!` is ignored).
+- A *oui*/*non* answer to a draft, and a refusal of the plan, are handled entirely in Python, without any LLM call. Approving the plan starts Writer.
+- A requested summary (not an email) needs neither approval and is stored as a plain document.
 - A change requested during a validation is treated as a revision, never as an implicit approval.
 - No sending or booking mechanism exists in the code.
 
@@ -349,28 +369,29 @@ All these functions accept an optional `directory` argument (used by the tests).
 
 ### Live trace panel (Streamlit)
 
-Each trace event from the agents (`model/trace.py`) is shown live in the trace panel:
+The agents' main steps (missions, delegations, tool calls, results, format errors, tool budget) are shown live in the trace panel; all raw trace events (`model/trace.py`), truncated, are available in the **+** button.
 - **Bubbles**: each agent speaks in its own bubble. For example, the Supervisor *delegates to Planning*; Planning *receives its mission*, *computes a date*, *returns its result*.
-- **Tokens per action**: after each action, the tokens of the LLM call that produced it are shown in grey (`1 063 entrée · 218 sortie`).
+- **Tokens per action**: after each action, the tokens of the LLM call(s) that led to it are shown in grey (`1 063 entrée · 218 sortie`).
 - **Totals**: the bubble header shows the agent's running total, and the status line shows the request total.
-- **Errors**: wrong formats, a reached tool budget and interrupted calls appear as steps.
+- **Errors**: an output in the wrong format and a reached tool budget appear as steps, and so does a model call that produced no retained action.
+- **Retention**: the panel of the last request of each conversation is kept only for the current Streamlit session (lost on reload or in another tab).
 
 The terminal prints the same events in colour.
 
 ### LLM log
 
-Each successful LLM call is appended to `data/logs/logs.jsonl` (local, ignored by Git, no rotation). Fields:
+Each LLM response with content is appended to `data/logs/logs.jsonl` (local, ignored by Git, no rotation), including truncated, filtered or refused outputs. Failed HTTP requests are not logged. Fields:
 - `horodatage`, `demande` (8-character request ID), `agent` ;
 - `modele` (requested) and `modele_retourne` (actual) ;
 - `finish_reason`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `duree_s` ;
-- `response`: the model's message, including tool calls.
+- `response` (the model's message, including tool calls) and `refusal`.
 
 ### Consumption and estimated cost per request
 
 - Each answer stores its consumption in `messages[-1].usage`: calls and tokens per agent, total, models used and, when rates are configured, the estimated cost.
 - Streamlit shows it in a folded *Consommation* block under each answer; the terminal prints a table.
 - Each agent is priced with the rate of **its own model** (orchestrator or agents profile), and the total is the sum.
-- An agent whose model has no rate is shown as *not estimated*, and so is the total, rather than being priced wrongly.
+- When the agents use another model without their own rate, their cost and the total are shown as *not estimated* rather than priced wrongly.
 - The cost is an estimate (`tokens × price per million`), not an invoice.
 
 To price logged requests again offline, for example to compare two models:
@@ -386,9 +407,19 @@ python -m model.usage --input 2 --output 10 --demande 4ecfe64f
 
 - **Local only.** `.streamlit/config.toml` sets `server.address = "127.0.0.1"`. The interface has no authentication: do not expose it on a network (anyone could read or delete conversations, approve drafts and start paid LLM calls).
 - **No real actions.** The tools only read (catalogues, Open-Meteo, Overpass). Emails and bookings do not exist in the code.
-- **Prompt injection.** A request cannot bypass the approvals. Approvals are stored in Python and resolved only by an explicit *oui*/*non*. Tool arguments outside the schema are refused. Selected IDs must belong to the candidates. Specialist error texts are bounded before being shown to the Supervisor.
-- **Secrets.** API keys stay in `.env`. Provider error messages are never shown or stored as is. Control characters are removed from displayed and stored texts.
-- **Personal data.** Requests, drafts and decisions are sent to the configured LLM provider. They are stored locally, unencrypted, in `data/conversations/` and `data/logs/`, **with no automatic retention limit**. Use fictional data only.
+- **Prompt injection.**
+  - Approvals are stored by Python and resolved only by an explicit yes/no answer, so a request cannot bypass them.
+  - Tool arguments outside the schema are refused (apart from the declared legacy names).
+  - Selected IDs must belong to the candidates.
+  - Specialist error texts are bounded before being shown to the Supervisor.
+- **Secrets and errors.**
+  - API keys stay in `.env`, and LLM HTTP errors are replaced by neutral messages.
+  - Specialist errors, including a provider refusal, are cleaned and bounded before being stored. Weather errors and the final answer are stored without a length limit.
+  - Control characters are removed from the assistant's answers, drafts, questions, specialist errors and terminal traces. User messages and titles are stored as typed.
+- **Personal data.**
+  - **Sent to third parties**: requests, drafts and decisions go to the configured LLM provider; city names go to Open-Meteo and Overpass.
+  - **Stored locally**: everything is kept unencrypted in `data/conversations/` and `data/logs/`, **with no automatic retention limit**.
+  - Use fictional data only.
 
 ---
 
@@ -417,10 +448,10 @@ These tests check contracts and behaviour, not the quality of a real model's cho
 
 | Technology | Use |
 |---|---|
-| Python 3.10+ | Language (pure Python orchestration, no agent framework) |
-| `openai` SDK | Chat Completions client for any OpenAI-compatible provider (OpenRouter, Ollama…) |
+| Python 3.11+ | Language (pure Python orchestration, no agent framework) |
+| `openai` 3.29 | Chat Completions client for any OpenAI-compatible provider (OpenRouter, Ollama…) |
 | Streamlit 1.67 | Graphical interface and live trace panel |
-| Rich | Terminal interface and coloured traces |
+| Rich 14.3 | Terminal interface and coloured traces |
 | `requests` | Open-Meteo and Overpass calls |
 | `python-dotenv` | Configuration from `.env` |
 | pytest | Tests |
@@ -432,10 +463,10 @@ These tests check contracts and behaviour, not the quality of a real model's cho
 
 - Catalogues are fictional; availability is never checked and nothing is booked or sent.
 - Only one email draft can be pending at a time (several emails are drafted one after the other).
-- Weather forecasts exist only for the next 16 days.
-- City names outside the catalogues must be spelled exactly (accents included) for the nearest-commune search.
-- Streamlit runs one request at a time for the whole application. Closing the page during a request leaves the conversation *Non finalisée* until the next message.
-- The agent trace panel is kept for the last request of the browser session; the full history stays in `data/logs/`.
+- Weather forecasts exist only for 16 days, today included.
+- City names outside the catalogues must be spelled with their exact accents for the nearest-commune search.
+- Streamlit runs one request at a time for the whole application. If the page is closed or reloaded during a request, the conversation may stay *Non finalisée* (status `running`) until the next message.
+- The agent trace panel is kept only for the current Streamlit session. The LLM responses stay in `data/logs/logs.jsonl`, and the messages and event state in `data/conversations/`.
 - Quality depends on the configured models: interpretation of free-form requests and qualitative choices remain LLM decisions; Python only guarantees that they respect the constraints.
 
 ---
