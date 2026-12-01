@@ -145,9 +145,9 @@ def test_steps_are_grouped_by_speaking_agent_and_summarised_in_one_line():
              ["Planning Agent", "reçoit sa mission"], ["Planning Agent", "calcule une date"],
              ["Supervisor", "termine l'orchestration"]]
     assert view.group_steps(steps) == [
-        ("Supervisor", ["analyse la demande", "délègue au Planning Agent : date et horaires"]),
-        ("Planning Agent", ["reçoit sa mission", "calcule une date"]),
-        ("Supervisor", ["termine l'orchestration"])]
+        ("Supervisor", [("analyse la demande", None), ("délègue au Planning Agent : date et horaires", None)]),
+        ("Planning Agent", [("reçoit sa mission", None), ("calcule une date", None)]),
+        ("Supervisor", [("termine l'orchestration", None)])]
     assert view.timeline_label(steps, 11.6, False) == "Organisation terminée en 12 s · 2 agents · 5 étapes"
     assert view.timeline_label(steps[:1], 0.2, True) == "Échec après 1 s · 1 agent · 1 étape"
 
@@ -630,3 +630,82 @@ def test_partial_cost_keeps_the_known_agent_costs_and_explains_the_missing_total
     assert view.usage_cost(usage) == "Coût total non estimé : tarif manquant pour le modèle d'un agent."
     rows = view.usage_rows(usage)
     assert rows[0]["Coût estimé (USD)"] == 0.0021 and rows[1]["Coût estimé (USD)"] is None
+
+
+# ##### Tokens en direct dans le fil des agents #####
+
+def llm_event(agent, prompt, completion):
+    return {"agent": agent, "type": "LLM", "texte": "appel au modèle", "prompt_tokens": prompt,
+            "completion_tokens": completion}
+
+
+def test_live_trace_attaches_each_call_tokens_to_the_action_it_produced():
+    live = view.LiveTrace()
+    assert live.feed(llm_event("Supervisor", 5700, 244)) is None  # mis de côté, pas encore d'action
+    step = live.feed({"agent": "Supervisor", "type": "ACTION", "texte": "planning_agent : {'instruction': 'x'}"})
+    assert step == ["Supervisor", "délègue au Planning Agent : date et horaires", 5700, 244]
+    live.feed({"agent": "planning agent", "type": "DEMANDE", "texte": "{}"})
+    live.feed(llm_event("planning agent", 1063, 218))
+    live.feed(llm_event("Supervisor", 99, 1))  # un autre agent : ne se mélange pas
+    weather = live.feed({"agent": "planning agent", "type": "ACTION", "texte": "get_meteo : {}"})
+    assert weather == ["Planning Agent", "consulte la météo", 1063, 218]
+    assert live.steps[1] == ["Planning Agent", "reçoit sa mission"]  # étape sans appel : pas de tokens
+    assert live.totals == {"Supervisor": (5799, 245), "Planning Agent": (1063, 218)}
+    assert live.total() == (6862, 463)
+
+
+def test_failed_or_repeated_calls_are_never_lost():
+    live = view.LiveTrace()
+    live.feed(llm_event("planning agent", 2055, 141))
+    assert live.feed({"agent": "planning agent", "type": "INFO", "code": "invalid_output",
+                      "texte": "Sortie invalide : Expecting value"}) == \
+        ["Planning Agent", "répond dans un mauvais format : correction demandée", 2055, 141]
+    live.feed(llm_event("planning agent", 10, 1))
+    live.feed({"agent": "planning agent", "type": "INFO", "code": "invalid_output", "texte": "Sortie invalide"})
+    assert live.steps[-1][2:] == [2065, 142]  # même étape répétée : tokens cumulés
+    live.feed(llm_event("decision making agent", 300, 30))  # appel interrompu, aucune action
+    live.flush()
+    assert live.steps[-1] == ["Decision-Making Agent", "appel au modèle sans action retenue", 300, 30]
+    assert view.progress_step({"agent": "planning agent", "type": "INFO", "code": "tool_budget", "texte": "x"}) \
+        == ("Planning Agent", "atteint son budget d'outils : réponse finale exigée")
+
+
+def test_tokens_are_shown_in_grey_next_to_the_action_with_the_agent_cumulative():
+    markdown = view.bubble_markdown("Planning Agent", [("reçoit sa mission", None), ("consulte la météo", (1063, 218))],
+                                    (3000, 450))
+    header, first, second = markdown.split("  \n")
+    assert header == ":blue[**Planning Agent**] :gray[· cumul 3 000 entrée · 450 sortie]"
+    assert first == "reçoit sa mission"
+    assert second == "consulte la météo :gray[1 063 entrée · 218 sortie]"
+    steps = [["Supervisor", "analyse la demande", 5700, 244], ["Planning Agent", "consulte la météo", 1063, 218]]
+    assert view.timeline_label(steps, 4, False) == \
+        "Organisation terminée en 4 s · 2 agents · 2 étapes · 7 225 tokens"
+
+
+class TokenOrchestrator(FakeOrchestrator):
+    """Comme le Supervisor réel : chaque appel au modèle est tracé avant l'action qu'il décide."""
+
+    def run(self, request, *, event_data=None, messages=None, interactive=False):
+        trace.tracer("Supervisor", "DEMANDE", "contexte")
+        trace.tracer("Supervisor", "LLM", "appel", prompt_tokens=5700, completion_tokens=244)
+        trace.action("Supervisor", "planning_agent : {'instruction': 'x'}")
+        trace.tracer("planning agent", "DEMANDE", "{}")
+        trace.tracer("planning agent", "LLM", "appel", prompt_tokens=1063, completion_tokens=218)
+        trace.action("planning agent", "get_next_day : {}")
+        trace.tracer("planning agent", "LLM", "appel", prompt_tokens=1298, completion_tokens=86)
+        trace.response("planning agent", '{"start": "2026-12-12T20:00", "end": "2026-12-12T23:59"}')
+        trace.tracer("Supervisor", "INFO", "État : success")
+        return self.response
+
+
+def test_streamlit_thread_shows_live_tokens_per_action_and_cumulative(ui):
+    ui.holder.orchestrator = TokenOrchestrator("Résultat consolidé.")
+    send(ui.app, "Une soirée à Namur")
+    bubbles = [(m.name, m.markdown[0].value.split("  " + chr(10))) for m in ui.app.chat_message
+               if m.name not in ("user", "assistant")]
+    supervisor, planning = bubbles[0], bubbles[1]
+    assert supervisor[1][2] == "délègue au Planning Agent : date et horaires :gray[5 700 entrée · 244 sortie]"
+    assert planning[1][0] == ":blue[**Planning Agent**] :gray[· cumul 2 361 entrée · 304 sortie]"
+    assert planning[1][2] == "calcule une date :gray[1 063 entrée · 218 sortie]"
+    assert planning[1][3] == "rend son résultat :gray[1 298 entrée · 86 sortie]"
+    assert ui.app.status[0].label.endswith("· 8 609 tokens")

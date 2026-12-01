@@ -147,27 +147,89 @@ def progress_step(event):
         return (name, "rédige la réponse" if agent == "Supervisor" else "rend son résultat")
     if kind == "INFO" and agent == "Supervisor" and text.startswith("État : "):
         return (name, "termine l'orchestration")
+    if kind == "INFO" and event.get("code") == "invalid_output":
+        return (name, "répond dans un mauvais format : correction demandée")
+    if kind == "INFO" and event.get("code") == "tool_budget":
+        return (name, "atteint son budget d'outils : réponse finale exigée")
     return None
 
 
+def step_tokens(step):
+    """(entrée, sortie) des appels au modèle rattachés à une étape, ou None."""
+    return (int(step[2]), int(step[3])) if len(step) >= 4 else None
+
+
+class LiveTrace:
+    """Fil des agents en direct : étapes réelles et tokens des appels LLM qui les ont produites.
+
+    Un événement « LLM » met de côté les tokens de l'agent ; ils sont rattachés à sa prochaine
+    étape visible (l'action que cet appel a décidée). Aucun calcul : valeurs du fournisseur.
+    """
+
+    def __init__(self):
+        self.steps, self.pending, self.totals = [], {}, {}
+
+    def feed(self, event):
+        """Traite une trace ; renvoie l'étape ajoutée, ou None (tokens mis de côté, trace technique…)."""
+        name = AGENT_LABELS.get(event.get("agent"), event.get("agent"))
+        if event.get("type") == "LLM":
+            used = (int(event.get("prompt_tokens") or 0), int(event.get("completion_tokens") or 0))
+            for store in (self.pending, self.totals):
+                previous = store.get(name, (0, 0))
+                store[name] = (previous[0] + used[0], previous[1] + used[1])
+            return None
+        step = progress_step(event)
+        if not step:
+            return None
+        tokens = self.pending.pop(step[0], None)
+        if self.steps and self.steps[-1][:2] == list(step):  # même étape répétée : cumuler ses tokens
+            if tokens:
+                last = step_tokens(self.steps[-1]) or (0, 0)
+                self.steps[-1][2:] = [last[0] + tokens[0], last[1] + tokens[1]]
+            return None
+        entry = list(step) + (list(tokens) if tokens else [])
+        self.steps.append(entry)
+        return entry
+
+    def flush(self):
+        """Fin du tour : les appels sans action visible (échec, interruption) restent comptés."""
+        for agent, tokens in list(self.pending.items()):
+            self.steps.append([agent, "appel au modèle sans action retenue", *tokens])
+        self.pending.clear()
+
+    def total(self):
+        return tuple(sum(values) for values in zip((0, 0), *self.totals.values()))
+
+
 def group_steps(steps):
-    """Regrouper les étapes consécutives d'un même agent : une bulle par prise de parole."""
+    """Regrouper les étapes consécutives d'un même agent : une bulle par prise de parole.
+
+    Chaque action est un couple (texte, tokens) ; tokens vaut None sans appel rattaché.
+    """
     groups = []
-    for agent, action in steps:
+    for step in steps:
+        agent, item = step[0], (step[1], step_tokens(step))
         if groups and groups[-1][0] == agent:
-            groups[-1][1].append(action)
+            groups[-1][1].append(item)
         else:
-            groups.append((agent, [action]))
+            groups.append((agent, [item]))
     return groups
 
 
+def steps_total(steps):
+    """Tokens (entrée, sortie) de toutes les étapes."""
+    return tuple(sum(values) for values in zip((0, 0), *(step_tokens(s) for s in steps if step_tokens(s))))
+
+
 def timeline_label(steps, seconds, failed):
-    """Ligne unique affichée une fois le tour terminé (durée mesurée, agents et étapes réels)."""
-    agents, count = len({agent for agent, _ in steps}), len(steps)
+    """Ligne unique affichée une fois le tour terminé (durée mesurée, agents, étapes et tokens réels)."""
+    agents, count = len({step[0] for step in steps}), len(steps)
     duration = f"{max(1, round(seconds))} s"
     head = f"Échec après {duration}" if failed else f"Organisation terminée en {duration}"
-    return (f"{head} · {agents} agent{'s' if agents > 1 else ''} · "
-            f"{count} étape{'s' if count > 1 else ''}")
+    label = (f"{head} · {agents} agent{'s' if agents > 1 else ''} · "
+             f"{count} étape{'s' if count > 1 else ''}")
+    prompt, completion = steps_total(steps)
+    return label + (f" · {_count(prompt + completion)} tokens" if prompt or completion else "")
 
 
 def _escape(text):
@@ -497,9 +559,23 @@ def agent_avatar(agent):
     return AGENT_ICONS.get(agent, DEFAULT_ICON)
 
 
-def bubble_markdown(agent, actions):
-    """Nom coloré puis actions, dans un seul bloc Markdown : interligne serré dans la bulle."""
-    lines = [f":{AGENT_COLORS.get(agent, 'gray')}[**{_escape(agent)}**]", *map(_escape, actions)]
+def token_note(tokens):
+    """Tokens d'une action, en gris : entrée · sortie."""
+    return f":gray[{_count(tokens[0])} entrée · {_count(tokens[1])} sortie]"
+
+
+def bubble_markdown(agent, actions, cumulative=None):
+    """Nom coloré (et cumul de l'agent) puis actions, dans un seul bloc Markdown serré.
+
+    actions : textes, ou couples (texte, tokens) dont les tokens s'affichent en gris.
+    """
+    header = f":{AGENT_COLORS.get(agent, 'gray')}[**{_escape(agent)}**]"
+    if cumulative and any(cumulative):
+        header += f" :gray[· cumul {_count(cumulative[0])} entrée · {_count(cumulative[1])} sortie]"
+    lines = [header]
+    for action in actions:
+        text, tokens = (action, None) if isinstance(action, str) else action
+        lines.append(_escape(text) + (f" {token_note(tokens)}" if tokens else ""))
     return "  \n".join(lines)
 
 
@@ -508,8 +584,13 @@ def _timeline(last):
     status = st.container(key="agents_saved").status(
         timeline_label(last["steps"], last["seconds"], last["failed"]), type="compact",
         state="error" if last["failed"] else "complete", expanded=False)
+    running = {}  # cumul de chaque agent jusqu'à la fin de la bulle
     for agent, actions in group_steps(last["steps"]):
-        status.chat_message(agent, avatar=agent_avatar(agent)).markdown(bubble_markdown(agent, actions))
+        before = running.get(agent, (0, 0))
+        used = [tokens for _, tokens in actions if tokens]
+        running[agent] = tuple(sum(values) for values in zip(before, *used)) if used else before
+        status.chat_message(agent, avatar=agent_avatar(agent)).markdown(
+            bubble_markdown(agent, actions, running[agent]))
 
 
 def _usage_details(usage, *, label):
@@ -578,23 +659,38 @@ def _pending_controls(conversation):
 def _execute(request):
     """Un tour synchrone via le contrôleur existant ; chaque trace réelle s'ajoute au fil des agents."""
     state = st.session_state
-    events, shown, current = [], [], {"agent": None, "slot": None, "actions": []}
+    events, live, current = [], LiveTrace(), {"agent": None, "slot": None, "actions": []}
+    shown = live.steps
     start = time.monotonic()
     with st.chat_message("assistant", avatar=agent_avatar("Supervisor")):
         status = st.container(key="agents_live").status(f":shimmer[{RUNNING_LABEL}]", type="compact", expanded=True)
 
+        def refresh_bubble():
+            current["slot"].markdown(bubble_markdown(current["agent"], current["actions"],
+                                                     live.totals.get(current["agent"])))
+
         def listen(event):
             events.append({key: event.get(key) for key in ("heure", "agent", "type")}
                           | {"texte": trace.reduce_text(event.get("texte", ""), 300)})
-            step = progress_step(event)
-            if not step or (shown and shown[-1] == list(step)):
+            count_before = len(live.steps)
+            step = live.feed(event)
+            if event.get("type") == "LLM":  # consommation en direct : statut et cumul de la bulle
+                prompt, completion = live.total()
+                status.update(label=f":shimmer[{RUNNING_LABEL}] · {_count(prompt + completion)} tokens")
+                if current["agent"] == AGENT_LABELS.get(event.get("agent"), event.get("agent")):
+                    refresh_bubble()
                 return
-            shown.append(list(step))
+            if step is None:
+                if len(live.steps) == count_before and live.steps and current["agent"] == live.steps[-1][0] \
+                        and current["actions"]:  # tokens ajoutés à l'étape répétée
+                    current["actions"][-1] = (live.steps[-1][1], step_tokens(live.steps[-1]))
+                    refresh_bubble()
+                return
             if current["agent"] != step[0]:  # un autre agent prend la parole : nouvelle bulle
                 bubble = status.chat_message(step[0], avatar=agent_avatar(step[0]))
                 current.update(agent=step[0], slot=bubble.empty(), actions=[])
-            current["actions"].append(step[1])
-            current["slot"].markdown(bubble_markdown(step[0], current["actions"]))
+            current["actions"].append((step[1], step_tokens(step)))
+            refresh_bubble()
 
         previous = getattr(trace, "_listenner", None)
         conversation = state.conversation
@@ -613,6 +709,7 @@ def _execute(request):
                     state.notice = str(error)
             finally:
                 trace.define_listenner(previous)
+        live.flush()  # appels sans action visible : toujours comptés dans le fil
         seconds = time.monotonic() - start
         failed = result is None or result["status"] in ("error", "interrupted")
         status.update(label=timeline_label(shown, seconds, failed),

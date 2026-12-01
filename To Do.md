@@ -1,3 +1,10 @@
+## Corrections pour l'examen — 1er décembre 2026
+
+- [x] **Planning ne sur-utilise plus ses outils.** Constat dans le journal du 30/11 : 8 à 11 appels par délégation (recherche des samedis un par un avec `get_next_day`, météo demandée pour des dates au-delà de 16 jours). Correction : Python fournit `calendar` (vendredis et samedis des 4 prochaines semaines, ou le jour imposé, format compact) et `weather_available_until` dans le contexte (`tools.upcoming_dates`, `event_state.get_planning_context`) ; budget de 2 tours d'outils imposé par Python (`Agent.max_tool_rounds`, activé pour Planning seulement), puis réponse finale exigée sans outils ; prompt aligné (dates prises dans `calendar`, une seule météo dans l'horizon). Le contexte de Planning reste sous la référence mesurée (308 octets < 422). Test de non-régression qui rejoue la boucle `get_next_day` : 3 appels au lieu d'une boucle jusqu'à 10.
+- [x] **Consommation en direct dans le fil des agents.** Après chaque action, les tokens de l'appel qui l'a produite s'affichent en gris ; cumul par agent dans l'en-tête de la bulle ; total de la demande dans la ligne de statut pendant l'exécution et dans la ligne repliée. Les appels sans action visible (mauvais format, budget d'outils, interruption) apparaissent comme étapes. Valeurs du fournisseur, sans calcul dans la vue (`LiveTrace`).
+- [x] Tests : 721 réussis (dont `tests/test_planning_tool_budget.py` et 4 tests de tokens en direct). Rendu vérifié par capture (orchestrateur simulé).
+- [ ] Les limites effectives restent 6 itérations / 24 appels / 8 délégations (`create_orchestrator`), malgré `max_llm_calls=40` dans `Supervisor.__init__` : à trancher.
+
 ## Streamlit : consommation, verrouillage et sécurité — 30 novembre 2026
 
 - [x] **Cœur récupéré :** `chore/improveOrchestration` (`4ceafbf`, ex-`009e158`) déjà présent via `main` ; `git merge` sans changement, aucune modification de `model/`, `controller/`, `dao/`, `main.py`.
