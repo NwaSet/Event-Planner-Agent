@@ -1,4 +1,11 @@
-"""Supervisor IA : choisit les tâches et leur ordre, Python conserve leurs résultats."""
+"""Permet de coordonner les agents : le Supervisor IA choisit tâches et ordre, Python garde les résultats.
+
+Définit le prompt du Supervisor, la classe Supervisor (outils de délégation, revise_event, clarify,
+bilan de consommation) et create_orchestrator, utilisée par le Controller pour traiter chaque demande.
+"""
+
+from collections.abc import Callable
+from typing import Any
 
 from . import trace
 from .agent import Agent
@@ -75,14 +82,27 @@ Une nouvelle demande peut relancer Decision-Making pour la seule catégorie en e
 
 
 class Supervisor(Agent):
-    def __init__(self, max_iterations=25, max_llm_calls=40, max_delegations=18):
+    """Agent orchestrateur qui délègue aux spécialistes et s'appuie sur l'état Python d'EventRun."""
+
+    def __init__(self, max_iterations: int = 25, max_llm_calls: int = 40, max_delegations: int = 18) -> None:
+        """Initialise le Supervisor avec ses limites et ses outils hors demande.
+
+        Args:
+            max_iterations: Nombre maximal d'appels au modèle dans la boucle ReAct.
+            max_llm_calls: Nombre maximal d'appels LLM pour toute la demande (tous agents).
+            max_delegations: Nombre maximal de délégations aux spécialistes par demande.
+
+        Raises:
+            ValueError: Si une limite n'est pas un entier positif.
+        """
         super().__init__("Supervisor", PROMPT_SUPERVISOR, max_iterations=max_iterations)
         if any(type(value) is not int or value < 1 for value in (max_iterations, max_llm_calls, max_delegations)):
             raise ValueError("Les limites doivent être des entiers positifs.")
         self.max_llm_calls, self.max_delegations = max_llm_calls, max_delegations
         self._bind(None)
 
-    def _bind(self, run):
+    def _bind(self, run: EventRun | None) -> None:
+        """Reconstruit les agents et les outils du Supervisor, liés à la demande en cours (ou à aucune)."""
         self._active_run = run
         budget, writer, planning, decision = create_all_agents()
         definitions = []
@@ -93,9 +113,13 @@ class Supervisor(Agent):
                 properties["category"] = {"type": "string", "enum": list(CATALOGS),
                     "description": "Obligatoire : venue = salle ; catering = traiteur ; provider = prestataire technique. Une seule catégorie, jamais implicite."}
 
-            def make_handler(task):
+            def make_handler(task: str | None) -> Callable[..., dict[str, Any]]:
+                """Crée le gestionnaire de délégation d'une tâche (None : sélection par catégorie)."""
                 # task est figé par la fermeture : ce n'est pas un paramètre que le modèle peut fournir.
-                def handler(agent, instruction=None, category=None, demande=None, requirements=None, tasks=None):
+                def handler(agent: Agent, instruction: str | None = None, category: str | None = None,
+                            demande: str | None = None, requirements: dict[str, Any] | None = None,
+                            tasks: list[str] | None = None) -> dict[str, Any]:
+                    """Valide les arguments de délégation puis confie la tâche à l'agent via EventRun."""
                     # Lecture des anciens appels simulés ; seul instruction est exposé au modèle.
                     instruction = instruction if instruction is not None else demande
                     if not isinstance(instruction, str) or not instruction.strip():
@@ -122,7 +146,14 @@ class Supervisor(Agent):
             if run.interactive:
                 definitions.append((run.clarify, tool_schema("clarify", "Demander une précision indispensable et terminer ce tour.",
                                                            {"question": {"type": "string"}}, requis=["question"])))
-            def revise(requirements=None, replace=None, remove=None, unset=None, tasks=None, document_kind=None):
+
+            def revise(requirements: dict[str, Any] | None = None, replace: list[str] | None = None,
+                       remove: list[str] | None = None, unset: list[str] | None = None,
+                       tasks: list[str] | None = None, document_kind: str | None = None) -> dict[str, Any]:
+                """Révise les contraintes et les tâches de l'événement (outil revise_event).
+
+                Renvoie le résultat de la révision, les tâches et les contraintes effectivement modifiées.
+                """
                 # Compatibilité déterministe avec l'appel mal formé de la trace d4d7b578.
                 if document_kind is not None:
                     if document_kind not in ("email", "synthesis"):
@@ -150,8 +181,14 @@ class Supervisor(Agent):
         self.fonctions = {schema["function"]["name"]: function for function, schema in definitions}
         self.schemas = [schema for _, schema in definitions]
 
-    def prepare_tool_batch(self, appels):
-        """Un succès du premier outil ne doit pas masquer les délégations suivantes du lot."""
+    def prepare_tool_batch(self, appels: list[Any]) -> None:
+        """Annonce comme pending les tâches des délégations valides du lot, avant leur exécution.
+
+        Un succès du premier outil ne doit pas masquer les délégations suivantes du lot.
+
+        Args:
+            appels: Appels d'outils (tool_calls) du message du modèle.
+        """
         run = self._active_run
         if run is None or run.event_data["workflow"]["pending_input"]:
             return
@@ -202,7 +239,19 @@ class Supervisor(Agent):
             run.event_data["tasks"].setdefault(task, {"status": "pending"})
         run.reconcile_budget_task()
 
-    def run(self, request, *, event_data=None, messages=None, interactive=False):
+    def run(self, request: str, *, event_data: dict[str, Any] | None = None,
+            messages: list[dict[str, Any]] | None = None, interactive: bool = False) -> str:
+        """Traite une demande de l'utilisateur et publie sa consommation dans last_usage.
+
+        Args:
+            request: Message de l'utilisateur.
+            event_data: État de l'événement d'une conversation reprise, ou None pour un nouvel état.
+            messages: Historique de la conversation, utilisé en mode interactif.
+            interactive: True en mode conversation (clarifications et validations humaines).
+
+        Returns:
+            Réponse finale ou bilan Python de la demande.
+        """
         # Tokens de toute la demande (Supervisor et spécialistes) ; publié même en cas d'erreur.
         usage = new_usage()
         token = run_usage.set(usage)
@@ -213,7 +262,9 @@ class Supervisor(Agent):
             # L'identifiant relie ce bilan aux lignes du journal (python -m model.usage --demande).
             self.last_usage = {"demande": llm.demande_en_cours, **summarize(usage, llm.PRIX_ENTREE, llm.PRIX_SORTIE, price_for=llm.prix)}
 
-    def _run_request(self, request, event_data, messages, interactive):
+    def _run_request(self, request: str, event_data: dict[str, Any] | None,
+                     messages: list[dict[str, Any]] | None, interactive: bool) -> str:
+        """Exécute la demande avec un EventRun neuf ; renvoie la réponse ou le bilan, même sur erreur."""
         self.event_details = {}
         run = EventRun(request, self.max_llm_calls, self.max_delegations, event_data=event_data, interactive=interactive, messages=messages)
         self._bind(run)
@@ -246,5 +297,15 @@ class Supervisor(Agent):
             self._bind(None)
 
 
-def create_orchestrator(*, max_iterations=6, max_llm_calls=24, max_delegations=8) -> Agent:
+def create_orchestrator(*, max_iterations: int = 6, max_llm_calls: int = 24, max_delegations: int = 8) -> Agent:
+    """Crée le Supervisor utilisé pour traiter une demande.
+
+    Args:
+        max_iterations: Nombre maximal d'appels au modèle du Supervisor.
+        max_llm_calls: Nombre maximal d'appels LLM pour toute la demande.
+        max_delegations: Nombre maximal de délégations aux spécialistes.
+
+    Returns:
+        Supervisor prêt à traiter une demande.
+    """
     return Supervisor(max_iterations, max_llm_calls, max_delegations)

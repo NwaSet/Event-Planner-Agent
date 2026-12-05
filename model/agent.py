@@ -1,4 +1,13 @@
+"""Permet de faire fonctionner un agent ReAct : appels au modèle, exécution des outils et réponse finale.
+
+La classe Agent est la base de tous les agents du Model (Supervisor et spécialistes) : elle gère les
+corrections de sortie, le budget d'outils, la détection de stagnation et la transformation d'un agent
+en outil délégable (as_tool).
+"""
+
 import json
+from collections.abc import Callable
+from typing import Any
 
 from model import trace
 from model.llm import (chat, lire_arguments, message_assistant, tool_message, description_erreur,
@@ -6,7 +15,20 @@ from model.llm import (chat, lire_arguments, message_assistant, tool_message, de
 
 
 class Agent:
-    def __init__(self, name, instructions, tools=None, max_iterations=10, max_tool_rounds=None):
+    """Agent ReAct qui dialogue avec le modèle et exécute les outils qu'il demande."""
+
+    def __init__(self, name: str, instructions: str,
+                 tools: list[tuple[Callable[..., Any], dict[str, Any]]] | None = None,
+                 max_iterations: int = 10, max_tool_rounds: int | None = None) -> None:
+        """Initialise l'agent avec ses instructions et ses outils.
+
+        Args:
+            name: Nom de l'agent, utilisé dans les traces et pour choisir le profil LLM.
+            instructions: Prompt système de l'agent.
+            tools: Couples (fonction Python, schéma d'outil) mis à disposition du modèle.
+            max_iterations: Nombre maximal d'appels au modèle dans la boucle ReAct.
+            max_tool_rounds: Nombre maximal de tours d'outils avant d'exiger la réponse finale ; None = illimité.
+        """
         self.name = name
         self.instructions = instructions
         self.max_iterations = max_iterations
@@ -19,9 +41,24 @@ class Agent:
         # descriptions envoyées au modèle
         self.schemas = [schema for _, schema in tools]
 
-    def run(self, request, *, counters=None, validate=None, completed=None, summary=None, compact_output=False,
-            completed_output=None):
-        """Traite une demande et renvoie la réponse finale (texte)."""
+    def run(self, request: str, *, counters: dict[str, int] | None = None,
+            validate: Callable[[str], Any] | None = None, completed: Callable[[], bool] | None = None,
+            summary: Callable[[str], str] | None = None, compact_output: bool = False,
+            completed_output: Callable[[], str | None] | None = None) -> str:
+        """Traite une demande et renvoie la réponse finale (texte).
+
+        Args:
+            request: Demande transmise à l'agent.
+            counters: Compteurs globaux de la demande (appels LLM et limite) ; ceux du contexte si None.
+            validate: Fonction qui lève ValueError, TypeError ou KeyError si la réponse finale est invalide.
+            completed: Fonction qui indique si toutes les tâches attendues sont terminées.
+            summary: Fonction qui produit le bilan Python à renvoyer à la place du texte du modèle.
+            compact_output: True pour exiger, en cas de correction, un objet JSON compact sans outil.
+            completed_output: Fonction qui renvoie un contenu validé par l'humain terminant la délégation, ou None.
+
+        Returns:
+            Réponse finale, bilan Python ou instantané JSON partiel.
+        """
         token = run_counters.set(counters) if counters is not None else None
         try:
             return self._run(request, validate, completed, summary, compact_output, completed_output)
@@ -29,7 +66,13 @@ class Agent:
             if token is not None:
                 run_counters.reset(token)
 
-    def _run(self, request, validate, completed, summary, compact_output, completed_output):
+    def _run(self, request: str, validate: Callable[[str], Any] | None, completed: Callable[[], bool] | None,
+             summary: Callable[[str], str] | None, compact_output: bool,
+             completed_output: Callable[[], str | None] | None) -> str:
+        """Exécute la boucle ReAct : appels au modèle, outils, corrections et finalisation.
+
+        Met à jour last_status, last_reason et last_error_code pour le diagnostic de l'appelant.
+        """
         messages = [
             {"role": "system", "content": self.instructions},
             {"role": "user", "content": request},
@@ -183,8 +226,16 @@ class Agent:
                                     else "llm_error" if isinstance(error, ErreurLLM) else "invalid_output")
             return snapshot
 
-    def unexpected_arguments(self, nom_outil, arguments):
-        """Arguments hors schéma, hors compatibilité déclarée par la fonction (legacy_arguments)."""
+    def unexpected_arguments(self, nom_outil: str, arguments: dict[str, Any]) -> list[str]:
+        """Renvoie les arguments hors schéma, hors compatibilité déclarée par la fonction (legacy_arguments).
+
+        Args:
+            nom_outil: Nom de l'outil appelé.
+            arguments: Arguments fournis par le modèle.
+
+        Returns:
+            Noms des arguments non autorisés, triés ; liste vide si l'outil est inconnu.
+        """
         schema = next((item for item in self.schemas if item["function"]["name"] == nom_outil), None)
         function = self.fonctions.get(nom_outil)
         if schema is None or function is None:
@@ -194,11 +245,25 @@ class Agent:
         allowed |= set(legacy) if isinstance(legacy, (tuple, list, set, frozenset)) else set()
         return sorted(key for key in arguments if key not in allowed)
 
-    def prepare_tool_batch(self, appels):
-        """Point d'extension avant un lot d'outils ; les agents ordinaires n'annoncent aucune tâche."""
+    def prepare_tool_batch(self, appels: list[Any]) -> None:
+        """Sert de point d'extension avant un lot d'outils ; les agents ordinaires n'annoncent aucune tâche.
 
-    def execute_tool(self, appel):
-        """Exécute l'outil demandé par le modèle et renvoie le résultat sous forme de texte."""
+        Args:
+            appels: Appels d'outils (tool_calls) du message du modèle.
+        """
+
+    def execute_tool(self, appel: Any) -> str:
+        """Exécute l'outil demandé par le modèle et renvoie le résultat sous forme de texte.
+
+        Les erreurs (outil inconnu, arguments non autorisés, exception) sont renvoyées au modèle
+        sous forme d'objet JSON avec un code, au lieu d'interrompre l'agent.
+
+        Args:
+            appel: Appel d'outil (tool_call) renvoyé par le modèle.
+
+        Returns:
+            Résultat de l'outil, sérialisé en JSON compact s'il n'est pas déjà du texte.
+        """
         nom_outil = appel.function.name
         arguments = lire_arguments(appel)
         trace.action(self.name, f"{nom_outil} : {arguments}")
@@ -224,13 +289,24 @@ class Agent:
         trace.observation(self.name, resultat)
         return resultat
 
-    def as_tool(self, nom_outil, description, *, handler=None, properties=None, required=None, legacy_arguments=()):
+    def as_tool(self, nom_outil: str, description: str, *, handler: Callable[..., Any] | None = None,
+                properties: dict[str, Any] | None = None, required: list[str] | None = None,
+                legacy_arguments: tuple[str, ...] = ()) -> tuple[Callable[..., Any], dict[str, Any]]:
+        """Transforme cet agent en outil utilisable par un autre agent (pattern Supervisor).
+
+        Args:
+            nom_outil: Nom de l'outil exposé au modèle.
+            description: Description de l'outil pour le modèle.
+            handler: Fonction appelée avec (agent, demande, **arguments) ; sinon l'agent traite la demande.
+            properties: Propriétés du schéma ; un seul paramètre « demande » si None.
+            required: Paramètres obligatoires ; tous si None.
+            legacy_arguments: Anciens noms encore acceptés en plus du schéma (traces rejouées).
+
+        Returns:
+            Couple (fonction, schéma), comme les autres outils.
         """
-        Transforme cet agent en outil utilisable par un autre agent (pattern Supervisor).
-        Renvoie un couple (fonction, schema), comme les autres outils.
-        legacy_arguments : anciens noms encore acceptés en plus du schéma (traces rejouées).
-        """
-        def delegate(demande=None, *, instruction=None, **kwargs):
+        def delegate(demande: str | None = None, *, instruction: str | None = None, **kwargs: Any) -> Any:
+            """Délègue la demande à l'agent ; instruction remplace demande, sauf contradiction."""
             if instruction is not None:
                 if demande is not None and instruction != demande:
                     raise ValueError("Instructions de délégation contradictoires.")

@@ -1,12 +1,19 @@
-﻿"""Catalogue searches and safe tools exposed to the event agents."""
+"""Recherches dans les catalogues et outils sûrs mis à la disposition des agents de l'événement.
+
+Fournit les recherches publiques de salles, traiteurs et prestataires (get_venues, get_caterers,
+get_providers), la validation utilisateur (ask_user), les calculs de dates (get_next_day,
+upcoming_dates) et la météo Open-Meteo (get_meteo), ainsi que les schémas d'outils associés.
+"""
 
 import json
 import logging
 import math
 import re
 import unicodedata
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -18,29 +25,43 @@ DATA_DIR = Path(__file__).resolve().parents[2] / "data"
 LOGGER = logging.getLogger(__name__)
 
 
-def _error(code, message):
+def _error(code: str, message: str) -> dict[str, str]:
+    """Construit le dictionnaire d'erreur renvoyé aux agents (message lisible et code stable)."""
     return {"error": message, "code": code}
 
 
-def _normalize(value):
+def _normalize(value: str) -> str:
+    """Normalise un texte pour la comparaison : casse, accents, tirets, soulignés et espaces multiples."""
     value = unicodedata.normalize("NFKD", value.strip().casefold())
     return " ".join("".join(c for c in value if not unicodedata.combining(c))
                     .replace("_", " ").replace("-", " ").split())
 
 
-def _contains(values, expected):
+def _contains(values: list[str], expected: str) -> bool:
+    """Indique si l'une des valeurs est égale à la valeur attendue, après normalisation."""
     return any(_normalize(value) == _normalize(expected) for value in values)
 
 
-def normalize_event_type(value):
-    """Équivalences métier explicites ; aucune assimilation d'une soirée à un concert."""
+def normalize_event_type(value: str) -> str:
+    """Normalise un type d'événement en appliquant les équivalences métier explicites.
+
+    Aucune assimilation d'une soirée à un concert n'est faite.
+
+    Args:
+        value: Type d'événement tel que fourni par l'agent ou présent dans un catalogue.
+
+    Returns:
+        Type normalisé (minuscules, sans accents, mots reliés par « _ »), éventuellement remplacé par
+        son équivalent métier.
+    """
     normalized = _normalize(value).replace(" ", "_")
     return {"afterwork": "reception_entreprise", "after_work": "reception_entreprise",
             "soiree_classique": "soiree", "soiree_musicale": "soiree",
             "soiree_electronique": "soiree"}.get(normalized, normalized)
 
 
-def _read_catalog(filename, key):
+def _read_catalog(filename: str, key: str) -> list[dict[str, Any]] | dict[str, str]:
+    """Lit la liste de fiches d'un catalogue JSON, ou renvoie un dictionnaire d'erreur si elle est illisible."""
     try:
         with (DATA_DIR / filename).open(encoding="utf-8") as source:
             content = json.load(source)
@@ -53,8 +74,13 @@ def _read_catalog(filename, key):
         return _error("catalog_read_error", f"Impossible de lire {filename} : {error}")
 
 
-def _validate_filters(filters, schema):
-    """Validate the small subset of JSON Schema used by these search tools."""
+def _validate_filters(filters: dict[str, Any] | None,
+                      schema: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Valide les filtres selon le petit sous-ensemble de JSON Schema utilisé par ces outils de recherche.
+
+    Renvoie les filtres nettoyés (valeurs nulles ou vides retirées, textes normalisés) et None,
+    ou None et la description du problème.
+    """
     if filters is None:
         filters = {}
     if not isinstance(filters, dict):
@@ -93,7 +119,14 @@ def _validate_filters(filters, schema):
     return cleaned, None
 
 
-def _search(filename, key, filters, schema, matches, modifiers=()):
+def _search(filename: str, key: str, filters: dict[str, Any] | None, schema: dict[str, Any],
+            matches: Callable[[dict[str, Any], dict[str, Any]], bool],
+            modifiers: tuple[str, ...] = ()) -> list[dict[str, Any]] | dict[str, str]:
+    """Filtre un catalogue puis retient la commune compatible la plus proche.
+
+    Sans filtre exploitable ou avec un filtre invalide, le catalogue complet est renvoyé ;
+    une géolocalisation indisponible produit une erreur explicite.
+    """
     rows = _read_catalog(filename, key)
     if isinstance(rows, dict):
         return rows
@@ -116,20 +149,44 @@ def _search(filename, key, filters, schema, matches, modifiers=()):
         limit = filters.get("limit")
         return candidates[:limit] if limit is not None else candidates
     except Exception as error:
-        # A readable catalogue remains usable if a nested field cannot be filtered.
+        # Un catalogue lisible reste utilisable même si un champ imbriqué ne peut pas être filtré.
         LOGGER.warning("Filtrage de %s impossible : %s ; retour du catalogue complet", filename, error)
         return rows
 
 
-def row_cities(row):
+def row_cities(row: dict[str, Any]) -> list[str]:
+    """Renvoie les communes d'une fiche de catalogue.
+
+    Args:
+        row: Fiche dont le champ « lieux » est soit un dictionnaire avec « commune », soit un texte
+            listant plusieurs communes séparées par « / » ou des parenthèses.
+
+    Returns:
+        Liste des noms de communes de la fiche.
+    """
     location = row["lieux"]
     if isinstance(location, dict):
         return [location["commune"]]
     return [city.strip() for city in re.split(r"[/()]", location) if city.strip()]
 
 
-def nearest_candidates(filename, candidates, city, *, strict=False):
-    """Retenir la commune compatible la plus proche, sans relâcher les autres critères."""
+def nearest_candidates(filename: str, candidates: list[dict[str, Any]], city: str | None, *,
+                       strict: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Retient la commune compatible la plus proche, sans relâcher les autres critères.
+
+    Args:
+        filename: Nom du fichier catalogue ; son nom sans extension désigne la liste de communes géolocalisées.
+        candidates: Fiches déjà filtrées sur les autres critères.
+        city: Commune de référence ; aucun filtrage géographique si None ou vide.
+        strict: Si True, aucune commune voisine n'est recherchée quand la commune demandée n'a pas de candidat.
+
+    Returns:
+        Les fiches situées dans la commune retenue, et la description de la recherche géographique
+        (commune demandée, commune retenue, élargissement, base de calcul) ou None sans filtrage.
+
+    Raises:
+        ValueError: Si aucune commune candidate ne peut être géolocalisée.
+    """
     if not city or not candidates:
         return candidates, None
     local = [row for row in candidates if _contains(row_cities(row), city)]
@@ -146,7 +203,8 @@ def nearest_candidates(filename, candidates, city, *, strict=False):
                    "basis": "Distance à vol d'oiseau entre communes géolocalisées (Overpass), pas un trajet routier."}
 
 
-def _common_match(row, filters):
+def _common_match(row: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Vérifie les filtres communs à tous les catalogues : identifiants autorisés et type d'événement."""
     if "ids" in filters and row["id"] not in filters["ids"]:
         return False
     if "event_type" in filters:
@@ -156,7 +214,8 @@ def _common_match(row, filters):
     return True
 
 
-def _caterer_match(row, filters):
+def _caterer_match(row: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Vérifie qu'un traiteur respecte les filtres, tous les critères de formule portant sur une même formule."""
     if not _common_match(row, filters):
         return False
     if "city" in filters and not _contains([row["lieux"]["commune"]], filters["city"]):
@@ -167,7 +226,8 @@ def _caterer_match(row, filters):
         if not _contains(row["options_alimentaires"], option):
             return False
 
-    def formula_matches(formula):
+    def formula_matches(formula: dict[str, Any]) -> bool:
+        """Vérifie qu'une formule respecte le service, le repas complet, l'effectif et les plafonds de prix."""
         if "service_type" in filters and not _contains([formula["type_service"]], filters["service_type"]):
             return False
         if "full_meal" in filters and formula["repas_complet"] != filters["full_meal"]:
@@ -192,23 +252,52 @@ def get_caterers(city: str | None = None, province: str | None = None,
                  service_type: str | None = None, full_meal: bool | None = None,
                  dietary_options: list[str] | None = None,
                  ids: list[str] | None = None, limit: int | None = 5) -> list[dict] | dict:
-    """Match a single formula; academic TTC price is unit price times headcount."""
+    """Recherche les traiteurs dont une même formule respecte tous les critères.
+
+    Le prix TTC académique d'une formule est le prix unitaire multiplié par l'effectif.
+
+    Args:
+        city: Commune de référence ; à défaut de résultat sur place, commune compatible la plus proche.
+        province: Province d'implantation imposée.
+        event_type: Type d'événement adapté.
+        guests: Nombre de participants.
+        max_price_per_person: Plafond TTC par personne de la formule.
+        max_budget: Plafond TTC de la formule multipliée par guests ; nécessite guests.
+        service_type: Type de service (cocktail, buffet, service_a_table, food_truck, barbecue).
+        full_meal: Exige (True) ou exclut (False) une formule repas complet.
+        dietary_options: Options alimentaires toutes requises.
+        ids: Identifiants exacts autorisés.
+        limit: Nombre maximal de candidats filtrés ; tous si None.
+
+    Returns:
+        Fiches complètes des traiteurs retenus, le catalogue intégral si aucun filtre n'est
+        exploitable, ou un dictionnaire d'erreur.
+    """
     return _search("caterers.json", "traiteurs", locals(), SCHEMA_CATERERS, _caterer_match)
 
 
 LEVELS = ["absent", "basique", "standard", "bon", "excellent"]
-# Preserve requests from saved conversations while exposing only the common scale.
+# Conserve les demandes des conversations enregistrées tout en n'exposant que l'échelle commune.
 LEVEL_ALIASES = {"null": "absent", "tres nul": "basique", "simple": "basique",
                  "normal": "standard", "bien": "bon", "tres bien": "excellent",
                  "tres bon": "excellent", "exelent": "excellent", "parfait": "excellent"}
 
 
-def normalize_level(value):
+def normalize_level(value: str) -> str:
+    """Ramène un niveau technique (son, lumière, vidéo) à l'échelle commune.
+
+    Args:
+        value: Niveau exprimé librement, par exemple « très bien » ou « standard ».
+
+    Returns:
+        Niveau normalisé ; un alias connu est remplacé par son niveau de l'échelle LEVELS.
+    """
     value = _normalize(value)
     return LEVEL_ALIASES.get(value, value)
 
 
-def _level_matches(actual, requested):
+def _level_matches(actual: str | None, requested: str) -> bool:
+    """Indique si le niveau d'un kit atteint le niveau demandé ; « absent » exige l'absence."""
     if actual is None:
         return False
     actual, requested = normalize_level(actual), normalize_level(requested)
@@ -217,7 +306,8 @@ def _level_matches(actual, requested):
     return actual in LEVELS and requested in LEVELS and LEVELS.index(actual) >= LEVELS.index(requested)
 
 
-def _provider_match(row, filters):
+def _provider_match(row: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Vérifie qu'un prestataire respecte les filtres, toutes les exigences techniques portant sur un même kit."""
     if not _common_match(row, filters):
         return False
     for parameter, field in (("city", "lieux"), ("province", "province")):
@@ -227,7 +317,8 @@ def _provider_match(row, filters):
             if not isinstance(value, str) or not re.search(pattern, _normalize(value)):
                 return False
 
-    def kit_matches(kit):
+    def kit_matches(kit: dict[str, Any]) -> bool:
+        """Vérifie qu'un kit respecte le budget et les niveaux minimaux de son, lumière et vidéo."""
         if "max_budget" in filters and kit["prix_ttc"] > filters["max_budget"]:
             return False
         for parameter, field in (("sound_level", "son"), ("light_level", "light"), ("video_level", "video")):
@@ -243,11 +334,29 @@ def get_providers(city: str | None = None, province: str | None = None,
                   sound_level: str | None = None, light_level: str | None = None,
                   video_level: str | None = None,
                   ids: list[str] | None = None, limit: int | None = 5) -> list[dict] | dict:
-    """Match all technical requirements on one kit, with its all-inclusive TTC price."""
+    """Recherche les prestataires techniques dont un même kit respecte toutes les exigences.
+
+    Le prix TTC d'un kit est tout compris.
+
+    Args:
+        city: Commune de référence ; à défaut de résultat sur place, commune compatible la plus proche.
+        province: Province d'implantation ; les fiches sans province ne correspondent pas.
+        max_budget: Plafond du kit en EUR TTC tout compris.
+        sound_level: Niveau minimal de son (absent, basique, standard, bon, excellent).
+        light_level: Niveau minimal de lumière.
+        video_level: Niveau minimal de vidéo.
+        ids: Identifiants exacts autorisés.
+        limit: Nombre maximal de candidats filtrés ; tous si None.
+
+    Returns:
+        Fiches complètes des prestataires retenus, le catalogue intégral si aucun filtre n'est
+        exploitable, ou un dictionnaire d'erreur.
+    """
     return _search("providers.json", "prestataires", locals(), SCHEMA_PROVIDERS, _provider_match)
 
 
-def _venue_match(row, filters):
+def _venue_match(row: dict[str, Any], filters: dict[str, Any]) -> bool:
+    """Vérifie qu'une salle respecte les filtres de lieu, d'espace, de capacité, de prix et d'équipements."""
     if not _common_match(row, filters):
         return False
     for parameter, field in (("city", "commune"), ("province", "province")):
@@ -273,13 +382,38 @@ def get_venues(city: str | None = None, province: str | None = None,
                max_budget: float | None = None, rental_period: str | None = None,
                space_type: str | None = None, equipment: list[str] | None = None,
                ids: list[str] | None = None, limit: int | None = 5) -> list[dict] | dict:
-    """Academic rental price includes all venue costs."""
+    """Recherche les salles ; le prix de location académique inclut tous les frais de la salle.
+
+    Args:
+        city: Commune de référence ; à défaut de résultat sur place, commune compatible la plus proche.
+        province: Province de la salle.
+        event_type: Type d'événement adapté.
+        guests: Nombre de participants que la capacité doit accueillir.
+        max_budget: Plafond EUR TTC de location, sans supplément.
+        rental_period: Tarif à utiliser (journee par défaut, ou soiree).
+        space_type: Espace requis (interieur, exterieur ou les deux).
+        equipment: Équipements obligatoires.
+        ids: Identifiants exacts autorisés.
+        limit: Nombre maximal de candidats filtrés ; tous si None.
+
+    Returns:
+        Fiches complètes des salles retenues, le catalogue intégral si aucun filtre n'est exploitable,
+        ou un dictionnaire d'erreur.
+    """
     return _search("venues.json", "salles", locals(), SCHEMA_VENUES, _venue_match,
                    modifiers=("rental_period",))
 
 
 def ask_user(message: str) -> dict:
-    """Display the complete draft and request approval; never send anything."""
+    """Affiche le brouillon complet et demande sa validation ; n'envoie jamais rien.
+
+    Args:
+        message: Contenu complet à présenter à l'utilisateur.
+
+    Returns:
+        {"approved": True} si l'utilisateur valide, {"approved": False} s'il refuse, si le message
+        est vide ou si la saisie est interrompue.
+    """
     try:
         if not isinstance(message, str) or not message.strip():
             LOGGER.warning("Validation refusée : message vide ou invalide")
@@ -301,7 +435,8 @@ DAYS = {day: index for index, day in enumerate(
     ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"))}
 
 
-def _parse_date(value):
+def _parse_date(value: object) -> date | None:
+    """Convertit une date au format YYYY-MM-DD ; renvoie None si le format ou la date est invalide."""
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         return None
     try:
@@ -311,7 +446,15 @@ def _parse_date(value):
 
 
 def get_next_day(day: str, from_date: str | None = None) -> str | dict:
-    """Return the requested weekday strictly after the reference date."""
+    """Renvoie le jour de la semaine demandé strictement après la date de référence.
+
+    Args:
+        day: Jour de la semaine en anglais (monday à sunday).
+        from_date: Date de référence au format YYYY-MM-DD ; aujourd'hui si None.
+
+    Returns:
+        Date trouvée au format YYYY-MM-DD, ou un dictionnaire d'erreur si un argument est invalide.
+    """
     try:
         if not isinstance(day, str) or day.strip().casefold() not in DAYS:
             return _error("invalid_day", "Jour invalide : utilisez monday à sunday.")
@@ -328,10 +471,18 @@ WEATHER_HORIZON_DAYS = 16  # prévisions Open-Meteo : aujourd'hui inclus
 
 
 def upcoming_dates(today: str, weekday: str | None = None, weeks: int = 4) -> dict[str, str]:
-    """Prochaines occurrences calculées en Python (le modèle n'a plus à les chercher une par une).
+    """Calcule en Python les prochaines occurrences (le modèle n'a plus à les chercher une par une).
 
     Sans jour imposé : vendredis et samedis des `weeks` prochaines semaines ; sinon ce jour-là.
     Format compact {"2026-12-04": "fri", …} : le contexte de Planning reste petit.
+
+    Args:
+        today: Date de référence au format YYYY-MM-DD.
+        weekday: Jour imposé en anglais (monday à sunday) ; vendredi et samedi si absent ou inconnu.
+        weeks: Nombre de semaines à couvrir.
+
+    Returns:
+        Dictionnaire date ISO -> abréviation anglaise du jour sur trois lettres.
     """
     days = [weekday.strip().casefold()] if isinstance(weekday, str) and weekday.strip().casefold() in DAYS \
         else ["friday", "saturday"]
@@ -344,7 +495,14 @@ def upcoming_dates(today: str, weekday: str | None = None, weeks: int = 4) -> di
 
 
 def weather_available_until(today: str) -> str:
-    """Dernier jour pour lequel get_meteo peut renvoyer une prévision."""
+    """Renvoie le dernier jour pour lequel get_meteo peut fournir une prévision.
+
+    Args:
+        today: Date du jour au format YYYY-MM-DD.
+
+    Returns:
+        Dernier jour de l'horizon de prévision, au format YYYY-MM-DD.
+    """
     return (date.fromisoformat(today) + timedelta(days=WEATHER_HORIZON_DAYS - 1)).isoformat()
 
 
@@ -359,7 +517,16 @@ WEATHER_FIELDS = {
 
 
 def get_meteo(day: str, city: str) -> dict:
-    """Fetch and verify all daily values for the requested date (up to 16 days)."""
+    """Récupère et vérifie toutes les valeurs journalières d'Open-Meteo pour une date (jusqu'à 16 jours).
+
+    Args:
+        day: Date au format YYYY-MM-DD, entre aujourd'hui et la fin de l'horizon de prévision.
+        city: Ville de l'événement, géocodée par Open-Meteo.
+
+    Returns:
+        Prévision (ville, pays, date, températures, précipitations, vent, code météo, source),
+        ou un dictionnaire d'erreur si la date, la ville ou la réponse de l'API est invalide.
+    """
     try:
         event_date = _parse_date(day)
         if event_date is None:
@@ -427,7 +594,8 @@ def get_meteo(day: str, city: str) -> dict:
         return _error("invalid_api_response", f"Impossible de traiter la réponse Open-Meteo : {error}")
 
 
-def _optional(kind, description, **constraints):
+def _optional(kind: str, description: str, **constraints: Any) -> dict[str, Any]:
+    """Construit la propriété de schéma d'un paramètre facultatif, qui accepte aussi null (y compris dans enum)."""
     if "enum" in constraints:
         constraints["enum"] = [*constraints["enum"], None]
     return {"type": [kind, "null"], "description": description, **constraints}

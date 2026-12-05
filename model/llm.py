@@ -1,3 +1,10 @@
+"""Permet aux agents d'appeler le modèle de langage (API compatible OpenAI) et d'en suivre la consommation.
+
+Gère la configuration des deux profils (orchestrateur et agents) lue dans le .env, les nouvelles tentatives
+(429, 5xx), les messages d'erreur clairs (ErreurLLM), le journal des tokens (data/logs/logs.jsonl) et les
+utilitaires d'outils (tool_schema, lire_arguments, tool_message) utilisés par model/agent.py.
+"""
+
 import json
 import os
 import sys
@@ -7,6 +14,8 @@ from collections import deque
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
+from types import TracebackType
+from typing import Any
 from urllib.parse import urlsplit
 
 import openai
@@ -27,8 +36,8 @@ ORCHESTRATEUR = "Supervisor"  # seul agent servi par la configuration « orchest
 MAX_TOKENS_DECISION = 2048
 
 
-def _env(*noms):
-    """Première variable non vide parmi `noms` (espaces ignorés)."""
+def _env(*noms: str) -> str:
+    """Renvoie la première variable d'environnement non vide parmi `noms` (espaces ignorés), sinon ""."""
     for nom in noms:
         valeur = os.getenv(nom, "").strip()
         if valeur:
@@ -47,8 +56,15 @@ API_KEY_AGENTS = _env("LLM_API_KEY_AGENTS")
 MODELE_AGENTS = _env("LLM_MODEL_AGENTS")
 
 
-def configuration(agent=ORCHESTRATEUR):
-    """URL, clé et modèle de cet agent : profil « orchestrateur » ou « agents »."""
+def configuration(agent: str = ORCHESTRATEUR) -> dict[str, str]:
+    """Renvoie l'URL, la clé et le modèle de cet agent : profil « orchestrateur » ou « agents ».
+
+    Args:
+        agent: Nom de l'agent ; seul le Supervisor utilise le profil « orchestrateur ».
+
+    Returns:
+        Configuration : profil, suffixe des variables du .env, base_url, api_key et model.
+    """
     if agent == ORCHESTRATEUR:
         return {"profil": "orchestrateur", "suffixe": "_ORCHESTRATOR",
                 "base_url": BASE_URL, "api_key": API_KEY, "model": MODELE}
@@ -57,6 +73,8 @@ def configuration(agent=ORCHESTRATEUR):
     api_key = API_KEY_AGENTS or (API_KEY if base_url == BASE_URL else "")
     return {"profil": "agents", "suffixe": "_AGENTS",
             "base_url": base_url, "api_key": api_key, "model": MODELE_AGENTS or MODELE}
+
+
 # Tarifs indicatifs en dollars par million de tokens, pour chiffrer une demande comme si
 # le modèle était payant. Absents ou invalides : les tokens sont affichés sans coût.
 # Orchestrateur : les anciens noms LLM_PRICE_INPUT_PER_M / LLM_PRICE_OUTPUT_PER_M restent acceptés.
@@ -67,11 +85,17 @@ PRIX_ENTREE_AGENTS = usages.parse_price(_env("LLM_PRICE_INPUT_PER_M_AGENTS"))
 PRIX_SORTIE_AGENTS = usages.parse_price(_env("LLM_PRICE_OUTPUT_PER_M_AGENTS"))
 
 
-def prix(agent=ORCHESTRATEUR):
-    """(entrée, sortie) en USD par million de tokens pour le modèle de cet agent ; None = inconnu.
+def prix(agent: str = ORCHESTRATEUR) -> tuple[float | None, float | None]:
+    """Renvoie le tarif (entrée, sortie) en USD par million de tokens du modèle de cet agent.
 
     Sans tarif propre, les agents ne reprennent celui de l'orchestrateur que s'ils utilisent le
     même modèle chez le même fournisseur : un autre modèle n'est jamais chiffré au mauvais prix.
+
+    Args:
+        agent: Nom de l'agent.
+
+    Returns:
+        Couple (prix d'entrée, prix de sortie) ; None pour un prix inconnu.
     """
     if agent == ORCHESTRATEUR:
         return PRIX_ENTREE, PRIX_SORTIE
@@ -80,6 +104,7 @@ def prix(agent=ORCHESTRATEUR):
     entree = PRIX_ENTREE_AGENTS if PRIX_ENTREE_AGENTS is not None else (PRIX_ENTREE if meme_modele else None)
     sortie = PRIX_SORTIE_AGENTS if PRIX_SORTIE_AGENTS is not None else (PRIX_SORTIE if meme_modele else None)
     return entree, sortie
+
 
 FICHIER_TRACES = RACINE / "data/logs/logs.jsonl"
 JOURNAL = deque(maxlen=1000)                 # derniers appels du processus, mémoire bornée
@@ -102,11 +127,18 @@ class RunLimit(ErreurLLM):
     """Le budget global de la demande est épuisé."""
 
 
-def description_erreur(erreur, max_length=500):
-    """Message présentable : texte des erreurs applicatives, seulement le type sinon.
+def description_erreur(erreur: BaseException, max_length: int = 500) -> str:
+    """Renvoie un message présentable : texte des erreurs applicatives, seulement le type sinon.
 
     Les exceptions inattendues (fournisseur, bibliothèques) peuvent contenir des chemins
     ou des réponses brutes : elles ne sont ni affichées, ni persistées, ni renvoyées au LLM.
+
+    Args:
+        erreur: Exception à décrire.
+        max_length: Longueur maximale du message.
+
+    Returns:
+        Message nettoyé des caractères de contrôle.
     """
     if isinstance(erreur, (ErreurLLM, ValueError, TypeError, KeyError)):
         return traces.clean_text(erreur, max_length)
@@ -118,7 +150,12 @@ run_counters = ContextVar("run_counters", default=None)
 run_usage = ContextVar("run_usage", default=None)
 
 
-def count_llm_call():
+def count_llm_call() -> None:
+    """Compte un appel au modèle dans les compteurs de la demande en cours.
+
+    Raises:
+        RunLimit: Si la limite globale d'appels LLM de la demande est atteinte.
+    """
     counters = run_counters.get()
     if counters is not None:
         if counters["llm_calls"] >= counters["max_llm_calls"]:
@@ -126,17 +163,23 @@ def count_llm_call():
         counters["llm_calls"] += 1
 
 
-def nouvelle_demande():
-    """À appeler au début de chaque nouvelle demande de l'utilisateur."""
+def nouvelle_demande() -> str:
+    """Attribue un nouvel identifiant de demande ; à appeler au début de chaque demande de l'utilisateur."""
     global demande_en_cours
     demande_en_cours = uuid.uuid4().hex[:8]
     return demande_en_cours
 
 
-def verifier_configuration(agent=None):
-    """None si la configuration semble correcte, sinon un message d'erreur.
+def verifier_configuration(agent: str | None = None) -> str | None:
+    """Vérifie qu'une clé API est configurée pour le profil de l'agent.
 
     Sans agent : vérifie l'orchestrateur puis les agents (les deux servent à chaque demande).
+
+    Args:
+        agent: Nom de l'agent à vérifier ; les deux profils si None.
+
+    Returns:
+        None si la configuration semble correcte, sinon un message d'erreur.
     """
     for nom in [agent] if agent else [ORCHESTRATEUR, "agents"]:
         config = configuration(nom)
@@ -151,8 +194,18 @@ def verifier_configuration(agent=None):
 _clients = {}
 
 
-def client(agent=ORCHESTRATEUR):
-    """Client OpenAI du profil de cet agent, créé une fois par fournisseur et clé."""
+def client(agent: str = ORCHESTRATEUR) -> openai.OpenAI:
+    """Renvoie le client OpenAI du profil de cet agent, créé une fois par fournisseur et clé.
+
+    Args:
+        agent: Nom de l'agent.
+
+    Returns:
+        Client OpenAI, sans nouvelle tentative automatique (gérées par chat()).
+
+    Raises:
+        ErreurLLM: Si la clé API du profil manque.
+    """
     config = configuration(agent)
     cle = (config["base_url"], config["api_key"])
     if cle not in _clients:
@@ -170,16 +223,28 @@ def client(agent=ORCHESTRATEUR):
 
 # --- Appel au modèle --------------------------------------------------------
 
-def chat(messages, tools=None, agent="?", temperature=0.3):
-    """
-    Envoie la conversation `messages` au modèle et renvoie son message de réponse.
+def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, agent: str = "?",
+         temperature: float = 0.3) -> Any:
+    """Envoie la conversation `messages` au modèle et renvoie son message de réponse.
 
-    - tools : liste de schémas d'outils (format OpenAI), ou None
-    - agent : nom de l'agent qui fait l'appel (pour les traces et les coûts)
+    Les erreurs 429 et 5xx donnent lieu à de nouvelles tentatives ; les autres erreurs du
+    fournisseur deviennent des ErreurLLM au message clair.
 
-    Le message renvoyé a deux attributs utiles :
-        .content     -> le texte de la réponse (peut être vide)
-        .tool_calls  -> la liste des outils que le modèle veut appeler (ou None)
+    Args:
+        messages: Historique de la conversation au format Chat Completions.
+        tools: Liste de schémas d'outils (format OpenAI), ou None.
+        agent: Nom de l'agent qui fait l'appel (pour le profil, les traces et les coûts).
+        temperature: Température d'échantillonnage.
+
+    Returns:
+        Message du modèle, avec deux attributs utiles :
+        .content (texte de la réponse, peut être vide) et
+        .tool_calls (liste des outils que le modèle veut appeler, ou None).
+
+    Raises:
+        ErreurLLM: Si l'appel échoue, est refusé ou filtré.
+        SortieInterrompue: Si la réponse est tronquée (finish_reason « length »).
+        RunLimit: Si la limite globale d'appels LLM de la demande est atteinte.
     """
     config = configuration(agent)
     modele, base_url, suffixe = config["model"], config["base_url"], config["suffixe"]
@@ -260,8 +325,8 @@ def chat(messages, tools=None, agent="?", temperature=0.3):
     return reponse.choices[0].message
 
 
-def _enregistrer_usage(reponse, agent, duree, modele=None):
-    """Note les tokens consommés dans JOURNAL et dans traces.jsonl (modèle demandé pour cet agent)."""
+def _enregistrer_usage(reponse: Any, agent: str, duree: float, modele: str | None = None) -> None:
+    """Note les tokens consommés dans JOURNAL, la demande en cours et logs.jsonl (modèle demandé)."""
     modele = modele or configuration(agent)["model"]
     usage = reponse.usage
     message = reponse.choices[0].message
@@ -298,14 +363,21 @@ def _enregistrer_usage(reponse, agent, duree, modele=None):
                   completion_tokens=entree["completion_tokens"])
 
 
-def tool_schema(nom, description, proprietes, requis=None):
-    """
-    Construit la description d'un outil au format attendu par le modèle.
-    proprietes : {"ville": {"type": "string", "description": "..."}, ...}
-    requis     : liste des paramètres obligatoires (par défaut : tous)
-                 Passer [] pour un outil dont tous les paramètres sont facultatifs.
+def tool_schema(nom: str, description: str, proprietes: dict[str, Any],
+                requis: list[str] | None = None) -> dict[str, Any]:
+    """Construit la description d'un outil au format attendu par le modèle.
+
     Chat Completions utilise ici le mode non strict ; les paramètres facultatifs
     peuvent être omis, et leurs schémas autorisent null si la fonction l'accepte.
+
+    Args:
+        nom: Nom de l'outil.
+        description: Description de l'outil pour le modèle.
+        proprietes: Paramètres, par exemple {"ville": {"type": "string", "description": "..."}, ...}.
+        requis: Paramètres obligatoires (par défaut : tous) ; [] si tous sont facultatifs.
+
+    Returns:
+        Schéma de l'outil au format OpenAI (type « function »).
     """
     return {
         "type": "function",
@@ -322,8 +394,15 @@ def tool_schema(nom, description, proprietes, requis=None):
     }
 
 
-def lire_arguments(appel):
-    """Renvoie les arguments JSON ou une erreur structurée invalid_arguments."""
+def lire_arguments(appel: Any) -> dict[str, Any]:
+    """Renvoie les arguments JSON d'un appel d'outil ou une erreur structurée invalid_arguments.
+
+    Args:
+        appel: Appel d'outil (tool_call) renvoyé par le modèle.
+
+    Returns:
+        Arguments décodés, ou {"error": ..., "code": "invalid_arguments"} s'ils sont invalides.
+    """
     try:
         raw = appel.function.arguments
         arguments = json.loads("{}" if raw is None or raw == "" else raw)
@@ -334,8 +413,15 @@ def lire_arguments(appel):
         return {"error": f"Arguments JSON invalides : {erreur}", "code": "invalid_arguments"}
 
 
-def message_assistant(message):
-    """Convertit le message du modèle en dictionnaire à remettre dans l'historique."""
+def message_assistant(message: Any) -> dict[str, Any]:
+    """Convertit le message du modèle en dictionnaire à remettre dans l'historique.
+
+    Args:
+        message: Message renvoyé par chat().
+
+    Returns:
+        Message « assistant » avec son contenu et ses éventuels appels d'outils.
+    """
     resultat = {"role": "assistant", "content": message.content or ""}
     if message.tool_calls:
         resultat["tool_calls"] = [
@@ -346,22 +432,40 @@ def message_assistant(message):
     return resultat
 
 
-def tool_message(appel, resultat):
-    """Message qui renvoie au modèle le résultat d'un outil (tool_call_id ET name : certains fournisseurs, dont Mistral, exigent les deux)."""
+def tool_message(appel: Any, resultat: Any) -> dict[str, Any]:
+    """Construit le message qui renvoie au modèle le résultat d'un outil.
+
+    Le message contient tool_call_id ET name : certains fournisseurs, dont Mistral, exigent les deux.
+
+    Args:
+        appel: Appel d'outil (tool_call) auquel on répond.
+        resultat: Résultat de l'outil, sérialisé en JSON s'il n'est pas du texte.
+
+    Returns:
+        Message de rôle « tool ».
+    """
     if not isinstance(resultat, str):
         resultat = json.dumps(resultat, ensure_ascii=False)
     return {"role": "tool", "tool_call_id": appel.id, "name": appel.function.name, "content": resultat}
 
+
 # --- Coûts ------------------------------------------------------------------
 
-def resume_couts(prix_input_par_million=None, prix_output_par_million=None):
+def resume_couts(prix_input_par_million: float | None = None, prix_output_par_million: float | None = None) -> float:
+    """Affiche les tokens consommés depuis le lancement du script, agent par agent, et le coût estimé.
+
+    Prix en dollars par million de tokens : ceux passés en argument valent pour tous les agents ;
+    sinon chaque agent utilise le tarif de son modèle (prix(), 0 s'il est absent).
+
+    Args:
+        prix_input_par_million: Prix commun des tokens d'entrée, ou None.
+        prix_output_par_million: Prix commun des tokens de sortie, ou None.
+
+    Returns:
+        Coût total estimé en dollars.
     """
-    Affiche les tokens consommés depuis le lancement du script, agent par agent,
-    et le coût estimé. Prix en dollars par million de tokens : ceux passés en argument valent
-    pour tous les agents ; sinon chaque agent utilise le tarif de son modèle (prix(), 0 s'il
-    est absent). Renvoie le coût total estimé.
-    """
-    def tarif(agent):
+    def tarif(agent: str) -> tuple[float, float]:
+        """Renvoie le tarif (entrée, sortie) appliqué à l'agent, 0 pour un prix inconnu."""
         entree, sortie = prix(agent)
         return (prix_input_par_million if prix_input_par_million is not None else entree or 0,
                 prix_output_par_million if prix_output_par_million is not None else sortie or 0)
@@ -396,7 +500,7 @@ def resume_couts(prix_input_par_million=None, prix_output_par_million=None):
 
 # --- Messages d'erreur lisibles ----------------------------------------------
 
-def _afficher_erreur(type_erreur, erreur, pile):
+def _afficher_erreur(type_erreur: type[BaseException], erreur: BaseException, pile: TracebackType | None) -> None:
     """Remplace la longue pile d'erreur Python par un message clair pour nos erreurs."""
     if isinstance(erreur, ErreurLLM):
         traces.console.print(f"\n[bold red]Problème avec le LLM :[/] {escape(str(erreur))}")

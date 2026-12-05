@@ -1,9 +1,14 @@
-"""Incidents réels 48267a87 / 111ef5d1 : aucun modèle ni réseau réels."""
+"""Teste le parcours afterwork à partir des incidents réels 48267a87 et 111ef5d1.
+
+Aucun modèle ni réseau réel : les réponses LLM sont simulées et la date du jour est figée.
+"""
+
 import copy
 import json
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -22,17 +27,22 @@ PLANNING = {"start": "2026-12-05T19:30", "end": "2026-12-05T23:30"}
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch):
+def isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fige la date du jour, neutralise le traceur et interdit tout appel LLM non simulé."""
     class Today(date):
+        """Date dont le jour courant est figé pour rendre les tests reproductibles."""
         @classmethod
-        def today(cls):
+        def today(cls) -> date:
+            """Renvoie la date fixe utilisée comme jour courant."""
             return cls(2026, 11, 27)
+
     monkeypatch.setattr(event_state, "date", Today)
     monkeypatch.setattr(trace, "tracer", Mock())
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=AssertionError("LLM non simulé")))
 
 
-def test_logged_revision_resolves_date_and_budget_without_llm_repair():
+def test_logged_revision_resolves_date_and_budget_without_llm_repair() -> None:
+    """Vérifie que la révision journalisée résout la date et le budget sans réparation par le LLM."""
     previous = EventRun(INITIAL, interactive=True).event_data
     run = EventRun(ANSWER, event_data=previous, interactive=True)
     supervisor = create_orchestrator()
@@ -46,7 +56,8 @@ def test_logged_revision_resolves_date_and_budget_without_llm_repair():
     assert run.conversation_context([])["today"] == "2026-11-27"
 
 
-def test_afterwork_alias_and_meal_filter_reach_real_candidates():
+def test_afterwork_alias_and_meal_filter_reach_real_candidates() -> None:
+    """Vérifie que le type afterwork et le filtre repas atteignent de vrais candidats du catalogue."""
     catalogs = load_catalogs()
     afterwork = search_candidates("venue", {"event_type": "afterwork", "guests": 100, "city": "Namur"}, catalogs=catalogs)
     assert afterwork["status"] == "matched"
@@ -62,27 +73,32 @@ def test_afterwork_alias_and_meal_filter_reach_real_candidates():
     assert meal["status"] == "matched"
 
 
-def test_budget_announcement_without_ceiling_is_not_pending():
+def test_budget_announcement_without_ceiling_is_not_pending() -> None:
+    """Vérifie que le budget annoncé sans plafond ne laisse pas la tâche budget en attente."""
     run = EventRun("Pas de limite de budget", interactive=True)
     run.remember(tasks=["planning", "budget", "venue"])
     assert run.event_data["tasks"].get("budget", {}).get("status") != "pending"
 
 
-def test_explicit_past_date_is_rejected():
+def test_explicit_past_date_is_rejected() -> None:
+    """Vérifie que la date passée explicite est refusée."""
     run = EventRun("Le 6 décembre 2025", interactive=True)
     with pytest.raises((ValueError, event_state.TaskImpossible), match="passée|passé"):
         run.remember({"date": "2025-12-06"})
 
 
-def message(content=None, *calls):
+def message(content: str | None = None, *calls: SimpleNamespace) -> SimpleNamespace:
+    """Construit une réponse LLM simulée avec un contenu et d'éventuels appels d'outils."""
     return SimpleNamespace(content=content, tool_calls=list(calls) or None)
 
 
-def call(name, **arguments):
+def call(name: str, **arguments: Any) -> SimpleNamespace:
+    """Construit un appel d'outil simulé dont les arguments sont encodés en JSON."""
     return SimpleNamespace(id=name, function=SimpleNamespace(name=name, arguments=json.dumps(arguments)))
 
 
-def choose(messages):
+def choose(messages: list[dict[str, Any]]) -> SimpleNamespace:
+    """Simule le spécialiste : premier candidat, avec sa première formule ou son premier kit."""
     payload = json.loads(messages[1]["content"])
     candidate = payload["search"]["candidates"][0]
     selected = {"id": candidate["id"]}
@@ -94,13 +110,17 @@ def choose(messages):
 
 
 @pytest.mark.parametrize("with_provider", [False, True])
-def test_complete_clarification_selections_and_writer_within_existing_limits(monkeypatch, tmp_path, with_provider):
+def test_complete_clarification_selections_and_writer_within_existing_limits(monkeypatch: pytest.MonkeyPatch,
+                                                                             tmp_path: Path,
+                                                                             with_provider: bool) -> None:
+    """Vérifie que le parcours complet (clarification, sélections, rédaction) respecte les limites."""
     supervisor = create_orchestrator()
     observed = []
     stages = iter(["clarify", "revise", "delegate"])
     draft = "Objet : Devis afterwork du 5 décembre 2026\nMerci de confirmer vos disponibilités."
 
-    def simulate(messages, agent=None, **kwargs):
+    def simulate(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule le Supervisor par étapes et les agents de planification, de décision et de rédaction."""
         observed.append(agent)
         payload = json.loads(messages[1]["content"])
         if agent == "Supervisor":
@@ -158,7 +178,8 @@ def test_complete_clarification_selections_and_writer_within_existing_limits(mon
 
 
 @pytest.mark.parametrize("scope", ["nearest", "province_fallback", "city"])
-def test_existing_geography_runs_only_after_business_filtering(monkeypatch, scope):
+def test_existing_geography_runs_only_after_business_filtering(monkeypatch: pytest.MonkeyPatch, scope: str) -> None:
+    """Vérifie que le classement géographique n'intervient qu'après le filtrage métier des salles."""
     run = EventRun("Afterwork à Namur", interactive=True)
     ids = [row["id"] for row in run.catalogs["venue"] if row["lieux"]["commune"] in ("Dinant", "Arlon")
            and "reception_entreprise" in row["types_evenements_adaptes"]]
@@ -177,7 +198,8 @@ def test_existing_geography_runs_only_after_business_filtering(monkeypatch, scop
         assert rank.call_args.args[1] == "Namur"
 
 
-def test_no_venue_keeps_independent_services_and_explicit_partial_result(monkeypatch):
+def test_no_venue_keeps_independent_services_and_explicit_partial_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que sans salle, les services indépendants sont gardés et le résultat partiel est explicite."""
     run = EventRun("Afterwork à Namur. Génère un email au traiteur.", interactive=True)
     run.remember({"city": "Namur", "guests": 100, "event_type": "afterwork", "planning": PLANNING,
                   "venue_constraints": {"max_budget": 1}}, ["venue", "catering", "provider", "documents", "budget"])
@@ -193,7 +215,8 @@ def test_no_venue_keeps_independent_services_and_explicit_partial_result(monkeyp
     assert run.get_writer_context()["venue"] is None
 
 
-def test_explicit_cocktail_full_meal_is_not_silently_relaxed():
+def test_explicit_cocktail_full_meal_is_not_silently_relaxed() -> None:
+    """Vérifie que le cocktail avec repas complet explicite n'est pas assoupli en silence."""
     run = EventRun("Je veux un cocktail et un repas complet", interactive=True)
     requested = {"catering_constraints": {"service_type": "cocktail", "full_meal": True}}
     assert run.supervisor_requirements(requested) == requested
@@ -202,7 +225,8 @@ def test_explicit_cocktail_full_meal_is_not_silently_relaxed():
     assert search_candidates("venue", {"event_type": "type_inconnu"})["status"] == "no_match"
 
 
-def test_saved_real_failure_reopens_without_reinventing_constraints():
+def test_saved_real_failure_reopens_without_reinventing_constraints() -> None:
+    """Vérifie que le véritable échec sauvegardé se rouvre sans réinventer de contraintes."""
     original = copy.deepcopy(FIXTURE["event_data"])
     run = EventRun("organise la soirée", event_data=original, messages=FIXTURE["messages"], interactive=True)
     req = run.event_data["requirements"]
@@ -223,18 +247,21 @@ def test_saved_real_failure_reopens_without_reinventing_constraints():
     ("premier samedi de décembre", "2026-12-06", "2027-12-04"),
     ("premier samedi de décembre 2025", "2026-11-27", "2025-12-06"),
 ])
-def test_first_weekday_uses_current_year_or_explicit_year(text, today, expected):
+def test_first_weekday_uses_current_year_or_explicit_year(text: str, today: str, expected: str) -> None:
+    """Vérifie que le premier jour de semaine du mois prend l'année en cours, suivante ou explicite."""
     assert event_state.first_weekday_date(text, today) == expected
 
 
-def test_alias_preserves_allowed_event_types():
+def test_alias_preserves_allowed_event_types() -> None:
+    """Vérifie que la salle réservée aux concerts ne correspond pas à l'alias afterwork."""
     row = copy.deepcopy(load_catalogs()["venue"][0])
     row["types_evenements_adaptes"] = ["reception_entreprise"]
     row["types_evenements_adaptes"] = ["concert"]
     assert not tools._venue_match(row, {"event_type": "afterwork"})
 
 
-def test_repeated_verbose_revision_is_unchanged_and_does_not_restart_tasks():
+def test_repeated_verbose_revision_is_unchanged_and_does_not_restart_tasks() -> None:
+    """Vérifie que la révision verbeuse répétée est inchangée et ne relance pas les tâches."""
     run = EventRun(ANSWER, interactive=True)
     supervisor = create_orchestrator()
     supervisor._bind(run)
@@ -248,12 +275,14 @@ def test_repeated_verbose_revision_is_unchanged_and_does_not_restart_tasks():
     assert not run.event_data["requirements"].get("catering_constraints")
 
 
-def test_new_explicit_date_overrides_earlier_relative_request():
+def test_new_explicit_date_overrides_earlier_relative_request() -> None:
+    """Vérifie que la nouvelle date explicite remplace la demande relative antérieure."""
     run = EventRun("Change la date au 12 décembre 2026", messages=[{"role": "user", "content": ANSWER}], interactive=True)
     assert run.supervisor_requirements({"date": "2026-12-12"})["date"] == "2026-12-12"
 
 
-def test_independent_services_keep_known_province_without_a_city():
+def test_independent_services_keep_known_province_without_a_city() -> None:
+    """Vérifie que les services indépendants gardent la province connue en l'absence de ville."""
     run = EventRun("Dans la province de Namur", interactive=True)
     run.remember({"province": "Namur"}, ["venue", "catering", "provider"])
     run.record("venue", {"status": "no_match", "error": "Aucune salle compatible."})

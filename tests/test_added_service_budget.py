@@ -1,9 +1,15 @@
-"""Régression 52923e36 : prestation ajoutée après une allocation réservée à la salle."""
+"""Teste la régression 52923e36 : prestation ajoutée après une allocation budgétaire réservée à la salle.
+
+Vérifie que la recherche du nouveau service, la réallocation unique du budget et la réutilisation
+des résultats existants fonctionnent sans appels superflus au LLM.
+"""
 
 import copy
 import json
 from datetime import date
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -17,17 +23,26 @@ from model.event_state import EventRun
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch):
+def isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fige la date du jour, coupe les traces et interdit tout appel au LLM non simulé."""
     class Today(date):
+        """Date dont le jour courant est figé au 26 novembre 2026."""
+
         @classmethod
-        def today(cls):
+        def today(cls) -> "Today":
+            """Renvoie la date figée du 26 novembre 2026."""
             return cls(2026, 11, 26)
+
     monkeypatch.setattr(event_state, "date", Today)
     monkeypatch.setattr(trace, "tracer", Mock())
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=AssertionError("LLM non simulé")))
 
 
-def previous_event(*, failed_provider=False):
+def previous_event(*, failed_provider: bool = False) -> dict[str, Any]:
+    """Construit un événement déjà planifié dont tout le budget est alloué à la salle.
+
+    Avec failed_provider, la recherche du prestataire est marquée comme définitivement sans résultat.
+    """
     run = EventRun("Organiser une soirée à Namur pour 150 personnes, budget 10000 euros", interactive=True)
     run.remember({"city": "Namur", "guests": 150, "budget_total": 10000, "rental_period": "soiree"},
                  ["planning", "budget", "venue"])
@@ -45,13 +60,18 @@ def previous_event(*, failed_provider=False):
 
 @pytest.mark.parametrize("failed_provider", [False, True])
 @pytest.mark.parametrize("announced", [False, True])
-def test_added_provider_can_search_before_new_allocation(monkeypatch, failed_provider, announced):
+def test_added_provider_can_search_before_new_allocation(
+        monkeypatch: pytest.MonkeyPatch, failed_provider: bool, announced: bool) -> None:
+    """Vérifie qu'un prestataire ajouté est cherché avant la réallocation, sans toucher salle ni planning."""
     previous = previous_event(failed_provider=failed_provider)
     run = EventRun("trouve le prestataire technique", event_data=previous, interactive=True)
     _, _, _, decision = create_all_agents()
-    def choose(messages, **kwargs):
+
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Simule l'agent de décision en choisissant le premier prestataire et son premier kit."""
         row = json.loads(messages[1]["content"])["search"]["candidates"][0]
         return SimpleNamespace(content=json.dumps({"id": row["id"], "kit_id": row["kits"][0]["id"]}), tool_calls=None)
+
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=choose))
     result = run.delegate(decision, "Prestataire technique", "provider", tasks=["provider"] if announced else None)
     assert result["status"] == "success"
@@ -63,12 +83,14 @@ def test_added_provider_can_search_before_new_allocation(monkeypatch, failed_pro
     agent_module.chat.assert_called_once()
 
 
-def tool(name, **arguments):
+def tool(name: str, **arguments: Any) -> SimpleNamespace:
+    """Construit une fausse réponse du LLM contenant un seul appel d'outil."""
     return SimpleNamespace(content=None, tool_calls=[SimpleNamespace(id=name,
         function=SimpleNamespace(name=name, arguments=json.dumps(arguments)))])
 
 
-def test_saved_event_selects_provider_then_reallocates_once(tmp_path, monkeypatch):
+def test_saved_event_selects_provider_then_reallocates_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un événement sauvegardé choisit le prestataire puis réalloue le budget une seule fois."""
     previous = previous_event(failed_provider=True)
     conversation = create_conversation(previous["workflow"]["request"])
     conversation["event_data"] = previous
@@ -79,7 +101,9 @@ def test_saved_event_selects_provider_then_reallocates_once(tmp_path, monkeypatc
         tool("budgetary_agent", demande="Répartis le même budget pour salle et prestataire", tasks=["budget"]),
         tool("decision_making_agent", category="provider", demande="Prestataire technique", tasks=["provider"]),
     ])
-    def simulate(messages, agent=None, **kwargs):
+
+    def simulate(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule le Supervisor, l'agent budgétaire et l'agent de décision en contrôlant leurs entrées."""
         agents.append(agent)
         if agent == "Supervisor":
             return next(supervisor_steps)
@@ -92,6 +116,7 @@ def test_saved_event_selects_provider_then_reallocates_once(tmp_path, monkeypatc
         assert 4000 < payload["filters"]["max_budget"] <= 10000  # Reste global avant allocation.
         row = payload["search"]["candidates"][0]
         return SimpleNamespace(content=json.dumps({"id": row["id"], "kit_id": row["kits"][0]["id"]}), tool_calls=None)
+
     monkeypatch.setattr(agent_module, "chat", simulate)
     updated = continue_conversation(load_conversation(conversation["conversation_id"], tmp_path),
                                     "trouve le prestataire technique", directory=tmp_path, orchestrator_factory=create_orchestrator)
@@ -104,7 +129,8 @@ def test_saved_event_selects_provider_then_reallocates_once(tmp_path, monkeypatc
     assert load_conversation(updated["conversation_id"], tmp_path) == updated
 
 
-def test_explicit_zero_allocation_for_known_category_does_not_reallocate_in_a_loop():
+def test_explicit_zero_allocation_for_known_category_does_not_reallocate_in_a_loop() -> None:
+    """Vérifie qu'une allocation nulle explicite d'une catégorie connue ne réalloue pas en boucle."""
     previous = previous_event()
     previous["tasks"]["provider"] = {"status": "pending"}
     previous["budget_categories"] = ["venue", "provider"]
@@ -118,24 +144,29 @@ def test_explicit_zero_allocation_for_known_category_does_not_reallocate_in_a_lo
     agent_module.chat.assert_not_called()
 
 
-def test_no_global_ceiling_does_not_trigger_budgetary(monkeypatch):
+def test_no_global_ceiling_does_not_trigger_budgetary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que sans plafond budgétaire global, l'agent budgétaire n'est pas sollicité."""
     previous = previous_event()
     previous["requirements"].pop("budget_total")
     previous["results"]["budget"] = None
     previous["tasks"].pop("budget")
     run = EventRun("Prestataire technique", event_data=previous, interactive=True)
     _, _, _, decision = create_all_agents()
-    def choose(messages, **kwargs):
+
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Simule l'agent de décision en choisissant le premier prestataire et son premier kit."""
         payload = json.loads(messages[1]["content"])
         row = payload["search"]["candidates"][0]
         return SimpleNamespace(content=json.dumps({"id": row["id"], "kit_id": row["kits"][0]["id"]}), tool_calls=None)
+
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=choose))
     assert run.delegate(decision, "Prestataire", "provider")["status"] == "success"
     assert "budget" not in run.event_data["tasks"]
     assert agent_module.chat.call_count == 1
 
 
-def test_covered_allocation_and_successful_service_are_reused_without_more_calls():
+def test_covered_allocation_and_successful_service_are_reused_without_more_calls() -> None:
+    """Vérifie qu'une allocation couvrante et un service réussi sont réutilisés sans appel au LLM."""
     previous = previous_event()
     previous["results"]["budget"] = {"venue": .6, "catering": 0, "provider": .4}
     previous["budget_categories"] = ["venue", "provider"]
@@ -150,15 +181,19 @@ def test_covered_allocation_and_successful_service_are_reused_without_more_calls
     agent_module.chat.assert_not_called()
 
 
-def test_new_budget_scope_archives_old_approval_once_and_keeps_exact_document(monkeypatch):
+def test_new_budget_scope_archives_old_approval_once_and_keeps_exact_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une nouvelle portée budgétaire archive une fois l'ancienne validation et le document."""
     previous = previous_event()
     previous["plan_approval"] = {"approved": True, "plan": {}, "content": "Plan approuvé", "revision": 1}
     previous["results"]["documents"] = [{"content": " \r\nAncien email.  ", "approved": True, "revision": 1}]
     run = EventRun("Ajoute le prestataire technique", event_data=previous, interactive=True)
     _, _, _, decision = create_all_agents()
-    def choose(messages, **kwargs):
+
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Simule l'agent de décision en choisissant le premier prestataire et son premier kit."""
         row = json.loads(messages[1]["content"])["search"]["candidates"][0]
         return SimpleNamespace(content=json.dumps({"id": row["id"], "kit_id": row["kits"][0]["id"]}), tool_calls=None)
+
     monkeypatch.setattr(agent_module, "chat", choose)
     assert run.delegate(decision, "Prestataire", "provider")["status"] == "success"
     revision = run.event_data["workflow"]["revision"]

@@ -1,4 +1,4 @@
-"""Interface Streamlit d'Event Planner Agent.
+"""Point d'entrée de l'interface Streamlit d'Event Planner Agent.
 
 Lancement : streamlit run streamlit_app.py
 Le terminal Rich (python main.py) reste disponible et partage les mêmes conversations.

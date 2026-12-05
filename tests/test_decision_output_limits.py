@@ -1,9 +1,15 @@
-"""Régression f8d96bd9 : JSON imbriqué, raisonnement interrompu et reprise ciblée."""
+"""Teste la régression f8d96bd9 : JSON imbriqué, raisonnement interrompu et reprise ciblée.
+
+Vérifie aussi que seule la réponse de l'agent de décision est bornée en jetons et forcée en JSON,
+et qu'un nouveau tour ne rouvre que les échecs temporaires de sortie.
+"""
 
 from copy import deepcopy
 from datetime import date
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -22,26 +28,35 @@ PLANNING = {"start": "2026-12-12T19:00", "end": "2026-12-12T23:00"}
 ALLOCATION = {"venue": .35, "catering": .5, "provider": .15}
 
 
-def message(content=None, *calls):
+def message(content: str | None = None, *calls: SimpleNamespace) -> SimpleNamespace:
+    """Construit un faux message du LLM avec un texte et d'éventuels appels d'outils."""
     return SimpleNamespace(content=content, tool_calls=list(calls) or None)
 
 
-def call(name, **arguments):
+def call(name: str, **arguments: Any) -> SimpleNamespace:
+    """Construit un faux appel d'outil dont les arguments sont encodés en JSON."""
     return SimpleNamespace(id=name, function=SimpleNamespace(name=name, arguments=encode(arguments)))
 
 
-def response(msg, finish_reason="stop", tokens=40, reasoning=0):
+def response(msg: SimpleNamespace, finish_reason: str = "stop", tokens: int = 40,
+             reasoning: int = 0) -> SimpleNamespace:
+    """Construit une fausse réponse de l'API avec sa raison de fin et son usage de jetons."""
     return SimpleNamespace(model="modele-simule", choices=[SimpleNamespace(message=msg, finish_reason=finish_reason)],
         usage=SimpleNamespace(prompt_tokens=2587, completion_tokens=tokens,
                               completion_tokens_details=SimpleNamespace(reasoning_tokens=reasoning)))
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch, tmp_path):
+def isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Fige la date, isole le journal LLM, simule OpenRouter et interdit tout appel au LLM non simulé."""
     class Today(date):
+        """Date dont le jour courant est figé au 29 novembre 2026."""
+
         @classmethod
-        def today(cls):
+        def today(cls) -> "Today":
+            """Renvoie la date figée du 29 novembre 2026."""
             return cls(2026, 11, 29)
+
     monkeypatch.setattr(event_state, "date", Today)
     monkeypatch.setattr(trace, "tracer", Mock())
     monkeypatch.setattr(llm, "FICHIER_TRACES", tmp_path / "logs.jsonl")
@@ -53,7 +68,9 @@ def isolated(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("agent", ["Supervisor", "planning agent", "budgetary agent", "writer agent", "decision making agent"])
 @pytest.mark.parametrize("with_tools", [False, True])
-def test_only_decision_requests_a_bounded_json_response(monkeypatch, agent, with_tools):
+def test_only_decision_requests_a_bounded_json_response(
+        monkeypatch: pytest.MonkeyPatch, agent: str, with_tools: bool) -> None:
+    """Vérifie que seul l'agent de décision demande une réponse JSON bornée, avec ou sans outils."""
     api = Mock(return_value=response(message('{"id":"salle_054"}')))
     monkeypatch.setattr(llm, "client", lambda *_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
     tools = [llm.tool_schema("get_venues", "Recherche", {})] if with_tools else None
@@ -70,7 +87,8 @@ def test_only_decision_requests_a_bounded_json_response(monkeypatch, agent, with
         assert args["tool_choice"] == "auto"
 
 
-def test_unknown_backend_keeps_the_limit_without_openrouter_extensions(monkeypatch):
+def test_unknown_backend_keeps_the_limit_without_openrouter_extensions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un autre fournisseur garde la limite de jetons sans recevoir les extensions OpenRouter."""
     monkeypatch.setattr(llm, "BASE_URL", "http://localhost:11434/v1")
     api = Mock(return_value=response(message('{"id":"salle_054"}')))
     monkeypatch.setattr(llm, "client", lambda *_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=api))))
@@ -80,7 +98,8 @@ def test_unknown_backend_keeps_the_limit_without_openrouter_extensions(monkeypat
 
 
 @pytest.mark.parametrize("code", ["invalid_output", "interrupted_output"])
-def test_new_user_turn_reopens_exhausted_temporary_selection_only(monkeypatch, code):
+def test_new_user_turn_reopens_exhausted_temporary_selection_only(monkeypatch: pytest.MonkeyPatch, code: str) -> None:
+    """Vérifie qu'un nouveau tour rouvre seulement la sélection en échec temporaire, sauvegarde intacte."""
     run = EventRun(REQUEST, interactive=True)
     run.remember({"city": "Namur", "guests": 100}, ["catering", "provider"])
     run.event_data["results"]["providers"] = [{"id": "002", "kit_id": 5}]
@@ -95,7 +114,8 @@ def test_new_user_turn_reopens_exhausted_temporary_selection_only(monkeypatch, c
     assert resumed.event_data["tasks"]["catering"]["error_kind"] == "temporary_output"
     _, _, _, decision = create_all_agents()
 
-    def choose(messages, **kwargs):
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Simule l'agent de décision en choisissant le deuxième traiteur et sa première formule."""
         payload = json.loads(messages[1]["content"])
         row = payload["search"]["candidates"][1]
         return message(encode({"id": row["id"], "formula_id": row["formules"][0]["id"]}))
@@ -109,7 +129,8 @@ def test_new_user_turn_reopens_exhausted_temporary_selection_only(monkeypatch, c
 
 
 @pytest.mark.parametrize("status,code", [("no_match", None), ("error", "impossible")])
-def test_new_turn_does_not_reopen_a_permanent_business_failure(status, code):
+def test_new_turn_does_not_reopen_a_permanent_business_failure(status: str, code: str | None) -> None:
+    """Vérifie qu'un nouveau tour ne rouvre pas un échec métier définitif."""
     run = EventRun("Traiteur", interactive=True)
     run.event_data["tasks"]["catering"] = {"status": status, "code": code, "retryable": False}
     resumed = EventRun("Encore", event_data=run.event_data, interactive=True)
@@ -118,14 +139,17 @@ def test_new_turn_does_not_reopen_a_permanent_business_failure(status, code):
     agent_module.chat.assert_not_called()
 
 
-def test_party_nested_json_then_length_and_catering_only_resume(monkeypatch, tmp_path):
+def test_party_nested_json_then_length_and_catering_only_resume(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Vérifie qu'après JSON imbriqué puis coupure par longueur, la reprise ne relance que le traiteur."""
     supervisor_turn = 0
     catering_calls = 0
     resumed = False
     selected = {}
     called_tasks = []
 
-    def api(**params):
+    def api(**params: Any) -> SimpleNamespace:
+        """Simule l'API pour chaque agent et produit l'incident du traiteur avant la reprise."""
         nonlocal supervisor_turn, catering_calls
         messages = params["messages"]
         payload = json.loads(messages[1]["content"])

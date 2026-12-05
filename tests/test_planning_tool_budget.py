@@ -1,6 +1,7 @@
-"""Planning sans sur-utilisation d'outils : calendrier fourni par Python et budget de tours d'outils."""
+"""Teste le planning sans abus d'outils : calendrier fourni par Python et budget de tours d'outils."""
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -12,16 +13,19 @@ from model.agents.agents import create_planning_agent
 from model.event_state import EventRun
 
 
-def call(name, **args):
+def call(name: str, **args: Any) -> SimpleNamespace:
+    """Construit un faux appel d'outil dont l'identifiant dépend des arguments, pour qu'il reste unique."""
     return SimpleNamespace(id=f"{name}-{len(args)}-{json.dumps(args, sort_keys=True)}",
                            function=SimpleNamespace(name=name, arguments=json.dumps(args)))
 
 
-def answer(content=None, *calls):
+def answer(content: str | None = None, *calls: SimpleNamespace) -> SimpleNamespace:
+    """Construit une fausse réponse du LLM avec un texte et d'éventuels appels d'outils."""
     return SimpleNamespace(content=content, tool_calls=list(calls) or None)
 
 
-def test_calendar_lists_the_next_fridays_and_saturdays_strictly_after_today():
+def test_calendar_lists_the_next_fridays_and_saturdays_strictly_after_today() -> None:
+    """Vérifie le calendrier des prochains vendredis et samedis après aujourd'hui et l'horizon météo."""
     calendar = tools.upcoming_dates("2026-11-30")  # lundi
     assert list(calendar.items())[:4] == [("2026-12-04", "fri"), ("2026-12-05", "sat"),
                                           ("2026-12-11", "fri"), ("2026-12-12", "sat")]
@@ -32,7 +36,8 @@ def test_calendar_lists_the_next_fridays_and_saturdays_strictly_after_today():
     assert tools.weather_available_until("2026-11-30") == "2026-12-15"  # 16 jours, aujourd'hui inclus
 
 
-def test_planning_context_carries_calendar_and_weather_horizon():
+def test_planning_context_carries_calendar_and_weather_horizon() -> None:
+    """Vérifie que le contexte du planning contient le calendrier du jour demandé et l'horizon météo."""
     run = EventRun("Organise une soirée à Namur samedi.", interactive=True)
     run.today = "2026-11-30"
     run.event_data["requirements"].update(city="Namur", weekday="saturday")
@@ -41,18 +46,24 @@ def test_planning_context_carries_calendar_and_weather_horizon():
     assert context["weather_available_until"] == "2026-12-15"
 
 
-def test_planning_agent_has_a_two_round_tool_budget():
+def test_planning_agent_has_a_two_round_tool_budget() -> None:
+    """Vérifie que seul l'agent de planification est limité à deux tours d'outils."""
     assert create_planning_agent().max_tool_rounds == 2
     assert Agent("x", "y").max_tool_rounds is None  # les autres agents sont inchangés
 
 
-def test_model_looping_on_get_next_day_is_forced_to_answer_after_two_rounds(monkeypatch):
-    """Rejoue le journal du 30/11 : DeepSeek cherchait les samedis un par un (8 à 11 appels)."""
+def test_model_looping_on_get_next_day_is_forced_to_answer_after_two_rounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un modèle qui boucle sur get_next_day est forcé de répondre après deux tours d'outils.
+
+    Rejoue le journal du 30/11 : DeepSeek cherchait les samedis un par un (8 à 11 appels).
+    """
     monkeypatch.setattr(trace, "tracer", Mock())
     looping = iter(["2026-11-30", "2026-12-05", "2026-12-12", "2026-12-19", "2026-12-26"])
     seen_tools = []
 
-    def chat(messages, tools=None, agent=None, **kwargs):
+    def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule un modèle qui redemande get_next_day tant que des outils lui sont proposés."""
         seen_tools.append(tools)
         if tools is None:  # plus d'outils : le modèle doit conclure
             return answer('{"start": "2026-12-12T20:00", "end": "2026-12-12T23:59"}')
@@ -67,12 +78,15 @@ def test_model_looping_on_get_next_day_is_forced_to_answer_after_two_rounds(monk
     assert planning.last_status == "success"
 
 
-def test_budget_message_is_sent_once_and_traced(monkeypatch):
+def test_budget_message_is_sent_once_and_traced(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que le message de budget d'outils atteint est envoyé une seule fois et tracé."""
     tracer = Mock()
     monkeypatch.setattr(trace, "tracer", tracer)
     captured = []
 
-    def chat(messages, tools=None, agent=None, **kwargs):
+    def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule un modèle qui mémorise ses messages et appelle un outil tant qu'il en a."""
         captured.append([dict(m) if isinstance(m, dict) else m for m in messages])
         if tools is None:
             return answer('{"start": "2026-12-12T20:00", "end": "2026-12-12T23:59"}')
@@ -87,11 +101,14 @@ def test_budget_message_is_sent_once_and_traced(monkeypatch):
     assert any(c.args[1] == "INFO" and "Budget d'outils atteint" in c.args[2] for c in tracer.call_args_list)
 
 
-def test_agent_answering_within_budget_is_unchanged(monkeypatch):
+def test_agent_answering_within_budget_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un agent qui répond directement fait un seul appel, avec les outils proposés."""
     monkeypatch.setattr(trace, "tracer", Mock())
     calls = []
 
-    def chat(messages, tools=None, agent=None, **kwargs):
+    def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule un modèle qui répond immédiatement avec un horaire valide."""
         calls.append(tools)
         return answer('{"start": "2026-12-12T20:00", "end": "2026-12-12T23:59"}')
 

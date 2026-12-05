@@ -1,4 +1,8 @@
-"""Conversations locales JSON ; aucune dépendance aux agents ou à l'interface."""
+"""DAO des conversations : lecture, écriture atomique, renommage, suppression et liste des fichiers JSON locaux.
+
+Chaque conversation est un fichier data/conversations/<identifiant>.json validé à chaque lecture et écriture ;
+aucune dépendance aux agents ou à l'interface.
+"""
 
 import json
 import os
@@ -6,6 +10,7 @@ import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 
@@ -16,16 +21,27 @@ STATUSES = {"running", "completed", "partial", "refused", "error", "interrupted"
 class ConversationError(Exception):
     """Erreur de stockage/format présentable à l'utilisateur."""
 
-    def __init__(self, message, *, conversation=None):
+    def __init__(self, message: str, *, conversation: dict[str, Any] | None = None) -> None:
+        """Initialise l'erreur avec son message et, éventuellement, la conversation restée en mémoire.
+
+        Args:
+            message: Message présentable à l'utilisateur.
+            conversation: Résultat en mémoire quand la sauvegarde finale a échoué.
+        """
         super().__init__(message)
         self.conversation = conversation  # résultat en mémoire si la sauvegarde finale échoue
 
 
-def _now():
+def _now() -> str:
+    """Renvoie l'instant présent en UTC au format ISO 8601 avec fuseau."""
     return datetime.now(timezone.utc).isoformat()
 
 
-def _path(conversation_id, directory=None):
+def _path(conversation_id: object, directory: Path | str | None = None) -> Path:
+    """Renvoie le chemin du fichier d'une conversation après avoir vérifié l'identifiant et le dossier.
+
+    Refuse un identifiant mal formé, un lien symbolique ou un chemin sortant du dossier (ConversationError).
+    """
     if not isinstance(conversation_id, str) or not re.fullmatch(r"[0-9a-f]{32}", conversation_id):
         raise ConversationError("Identifiant de conversation invalide.")
     root = Path(directory) if directory is not None else CONVERSATIONS_DIR
@@ -35,8 +51,11 @@ def _path(conversation_id, directory=None):
     return target
 
 
-def _json_types(value):
-    """Ne pas convertir silencieusement des objets ou des identifiants en chaînes."""
+def _json_types(value: object) -> None:
+    """Vérifie récursivement que la valeur ne contient que des types JSON natifs.
+
+    Évite de convertir silencieusement des objets ou des identifiants en chaînes ; lève ValueError sinon.
+    """
     if isinstance(value, dict):
         if any(not isinstance(key, str) for key in value):
             raise ValueError("Les clés JSON doivent être des chaînes.")
@@ -49,7 +68,11 @@ def _json_types(value):
         raise ValueError(f"Type non sérialisable : {type(value).__name__}.")
 
 
-def _validate(conversation):
+def _validate(conversation: object) -> None:
+    """Vérifie le format complet d'une conversation (version, identifiant, titre, dates, statut, messages, état).
+
+    Lève ConversationError en cas de format invalide.
+    """
     try:
         if not isinstance(conversation, dict) or type(conversation.get("schema_version")) is not int or conversation["schema_version"] != 1:
             raise ValueError("Version de conversation incompatible (version 1 attendue).")
@@ -75,8 +98,18 @@ def _validate(conversation):
         raise ConversationError(f"Format de conversation invalide : {error}") from error
 
 
-def create_conversation(request):
-    """Créer un enregistrement indépendant en mémoire, sans LLM ni écriture."""
+def create_conversation(request: str) -> dict[str, Any]:
+    """Crée un enregistrement de conversation indépendant en mémoire, sans LLM ni écriture.
+
+    Args:
+        request: Première demande de l'utilisateur ; elle sert aussi de titre (tronqué à 80 caractères).
+
+    Returns:
+        Nouvelle conversation au statut running, contenant le premier message.
+
+    Raises:
+        ConversationError: Si la demande n'est pas un texte non vide.
+    """
     if not isinstance(request, str) or not request.strip():
         raise ConversationError("La demande doit être un texte non vide.")
     now = _now()
@@ -87,8 +120,8 @@ def create_conversation(request):
             "messages": [{"role": "user", "content": request}], "event_data": {}, "event_details": {}}
 
 
-def _stored_version(target):
-    """updated_at du fichier existant ; None s'il est absent ou illisible (il sera remplacé)."""
+def _stored_version(target: Path) -> str | None:
+    """Renvoie updated_at du fichier existant ; None s'il est absent ou illisible (il sera remplacé)."""
     try:
         with target.open(encoding="utf-8") as stream:
             value = json.load(stream).get("updated_at")
@@ -97,8 +130,22 @@ def _stored_version(target):
         return None
 
 
-def save_conversation(conversation, directory=None):
-    """Écrire dans un fichier temporaire voisin puis remplacer atomiquement le JSON."""
+def save_conversation(conversation: dict[str, Any], directory: Path | str | None = None) -> Path:
+    """Écrit la conversation dans un fichier temporaire voisin puis remplace atomiquement le JSON.
+
+    Un verrouillage optimiste refuse d'écraser un fichier modifié ailleurs depuis son ouverture ;
+    en cas de succès, updated_at est mis à jour dans la conversation reçue.
+
+    Args:
+        conversation: Conversation complète à enregistrer.
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Returns:
+        Chemin du fichier écrit.
+
+    Raises:
+        ConversationError: Si le format est invalide, le fichier modifié ailleurs ou l'écriture impossible.
+    """
     _validate(conversation)
     saved = {**conversation, "updated_at": _now()}
     _validate(saved)
@@ -131,8 +178,19 @@ def save_conversation(conversation, directory=None):
                 pass  # le JSON précédent reste intact même si le nettoyage du temporaire échoue
 
 
-def load_conversation(conversation_id, directory=None):
-    """Charger des données uniquement, sans agents, calculs ni modification de fichier."""
+def load_conversation(conversation_id: str, directory: Path | str | None = None) -> dict[str, Any]:
+    """Charge une conversation, sans agents, calculs ni modification de fichier.
+
+    Args:
+        conversation_id: Identifiant hexadécimal de 32 caractères.
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Returns:
+        Conversation validée.
+
+    Raises:
+        ConversationError: Si le fichier est introuvable, illisible, invalide ou ne correspond pas à l'identifiant.
+    """
     try:
         target = _path(conversation_id, directory)
         with target.open(encoding="utf-8") as stream:
@@ -149,23 +207,44 @@ def load_conversation(conversation_id, directory=None):
     return conversation
 
 
-def _short_title(title):
+def _short_title(title: object) -> str:
+    """Normalise les espaces d'un titre et le tronque à 80 caractères ; lève ConversationError s'il est vide."""
     if not isinstance(title, str) or not title.strip():
         raise ConversationError("Le titre doit être un texte non vide.")
     title = " ".join(title.split())
     return title if len(title) <= 80 else title[:77] + "..."
 
 
-def rename_conversation(conversation_id, title, directory=None):
-    """Changer uniquement le titre ; messages et état restent identiques."""
+def rename_conversation(conversation_id: str, title: str, directory: Path | str | None = None) -> dict[str, Any]:
+    """Change uniquement le titre d'une conversation ; messages et état restent identiques.
+
+    Args:
+        conversation_id: Identifiant de la conversation.
+        title: Nouveau titre, tronqué à 80 caractères.
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Returns:
+        Conversation renommée et sauvegardée.
+
+    Raises:
+        ConversationError: Si le titre est vide ou si la lecture ou l'écriture échoue.
+    """
     conversation = load_conversation(conversation_id, directory)
     conversation["title"] = _short_title(title)
     save_conversation(conversation, directory)
     return conversation
 
 
-def delete_conversation(conversation_id, directory=None):
-    """Supprimer définitivement le fichier JSON d'une conversation."""
+def delete_conversation(conversation_id: str, directory: Path | str | None = None) -> None:
+    """Supprime définitivement le fichier JSON d'une conversation.
+
+    Args:
+        conversation_id: Identifiant de la conversation.
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Raises:
+        ConversationError: Si l'identifiant est invalide, le fichier introuvable ou la suppression impossible.
+    """
     target = _path(conversation_id, directory)
     try:
         target.unlink()
@@ -175,8 +254,18 @@ def delete_conversation(conversation_id, directory=None):
         raise ConversationError("Impossible de supprimer la conversation.") from error
 
 
-def list_conversations(directory=None):
-    """Métadonnées triées par création décroissante et diagnostics des fichiers illisibles."""
+def list_conversations(directory: Path | str | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Liste les métadonnées des conversations, triées par création décroissante, et les fichiers illisibles.
+
+    Args:
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Returns:
+        Dictionnaire avec conversations (identifiant, titre, dates, statut) et errors (fichier, message).
+
+    Raises:
+        ConversationError: Si le dossier des conversations ne peut pas être consulté.
+    """
     root = Path(directory) if directory is not None else CONVERSATIONS_DIR
     entries, errors = [], []
     try:

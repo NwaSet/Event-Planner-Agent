@@ -1,9 +1,13 @@
-"""Menu terminal : nouvelles exécutions indépendantes et historique en lecture seule."""
+"""Point d'entrée terminal (Rich) : menu, nouvelles conversations, historique et poursuite d'une conversation.
+
+Sous Windows, launch ouvre une nouvelle console sauf avec --current-console.
+"""
 
 import argparse
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from rich.table import Table
 from rich.text import Text
@@ -19,7 +23,12 @@ STATUS_LABELS = {"running": "Non finalisée", "completed": "Terminée", "partial
 EXIT_CODES = {"completed": 0, "partial": 2, "refused": 2, "error": 1, "interrupted": 130, "waiting": 0}
 
 
-def show_result(conversation):
+def show_result(conversation: dict[str, Any]) -> None:
+    """Affiche la dernière réponse avec son statut, la consommation de tokens et la question de validation en attente.
+
+    Args:
+        conversation: Conversation dont le dernier message est la réponse de l'assistant.
+    """
     status = conversation["status"]
     color = "green" if status == "completed" else "red" if status == "error" else "yellow"
     trace.surrond(conversation["messages"][-1]["content"], STATUS_LABELS[status], color)
@@ -32,7 +41,15 @@ def show_result(conversation):
                             "Validez-vous ce brouillon exact ? (oui/non)")
 
 
-def show_history(directory=None):
+def show_history(directory: Path | str | None = None) -> int:
+    """Affiche l'historique, puis la conversation choisie, et permet de la poursuivre.
+
+    Args:
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Returns:
+        Code de sortie : 0 pour un retour au menu, sinon celui de la conversation poursuivie.
+    """
     history = list_conversations(directory)
     for error in history["errors"]:
         trace.surrond(error["file"] + " : " + error["error"], "Conversation illisible", "yellow")
@@ -58,7 +75,17 @@ def show_history(directory=None):
         trace.surrond("Choisissez un numéro de la liste ou 0.", "Choix invalide", "yellow")
 
 
-def conversation_loop(conversation, directory=None, exit_code=0):
+def conversation_loop(conversation: dict[str, Any], directory: Path | str | None = None, exit_code: int = 0) -> int:
+    """Poursuit une conversation tour après tour jusqu'à « quitter », une saisie vide ou une interruption.
+
+    Args:
+        conversation: Conversation à poursuivre.
+        directory: Dossier des conversations ; celui du projet si None.
+        exit_code: Code de sortie courant, renvoyé si aucun tour ne le modifie.
+
+    Returns:
+        Code de sortie correspondant au statut du dernier tour (130 après une interruption).
+    """
     trace.surrond(conversation["title"], "Conversation — Quitter ou Entrée pour revenir au menu", "cyan")
     state = conversation["event_data"]
     pending = state.get("workflow", state).get("pending_input")
@@ -82,7 +109,15 @@ def conversation_loop(conversation, directory=None, exit_code=0):
             exit_code = 1
 
 
-def main(*, directory=None) -> int:
+def main(*, directory: Path | str | None = None) -> int:
+    """Affiche le menu principal en boucle : nouvelle conversation, historique ou sortie.
+
+    Args:
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Returns:
+        Code de sortie du programme (0 terminé, 1 erreur, 2 partiel ou refusé, 130 interrompu).
+    """
     exit_code = 0
     try:
         while True:
@@ -124,7 +159,15 @@ def main(*, directory=None) -> int:
         return 130
 
 
-def launch(argv=None) -> int:
+def launch(argv: list[str] | None = None) -> int:
+    """Lit les arguments de la ligne de commande puis lance le menu, dans une nouvelle console sous Windows.
+
+    Args:
+        argv: Arguments de la ligne de commande ; ceux du processus si None.
+
+    Returns:
+        Code de sortie du menu ou du processus de la nouvelle console (1 si elle ne peut pas s'ouvrir).
+    """
     parser = argparse.ArgumentParser(description="Event Planner Agent — console Rich")
     parser.add_argument("--current-console", action="store_true",
                         help="Utiliser le terminal actuel au lieu d'ouvrir une nouvelle console Windows.")

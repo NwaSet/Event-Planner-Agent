@@ -1,7 +1,13 @@
+"""Teste la synthèse textuelle de l'événement présentée à l'utilisateur.
+
+Vérifie qu'elle affiche noms, dates locales et coûts sans JSON ni identifiant interne,
+et qu'une synthèse partielle explique les tâches non résolues.
+"""
 from model.event_state import EventRun
 
 
-def test_complete_summary_displays_names_local_dates_and_constraints_without_json():
+def test_complete_summary_displays_names_local_dates_and_constraints_without_json() -> None:
+    """Vérifie que la synthèse complète affiche noms, dates locales et contraintes, sans JSON."""
     run = EventRun("Soirée")
     run.remember({"rental_period": "soiree"})
     for task, result in (
@@ -23,14 +29,16 @@ def test_complete_summary_displays_names_local_dates_and_constraints_without_jso
     assert all(internal not in output for internal in ("{", "}", "salle_001", "traiteur_001", "heure_fin_musique"))
 
 
-def test_venue_summary_never_invents_supplier_restrictions():
+def test_venue_summary_never_invents_supplier_restrictions() -> None:
+    """Vérifie que la synthèse de la salle n'invente jamais de restriction de fournisseurs."""
     run = EventRun("Salle")
     run.record("venue", {"status": "success", "result": {"id": "salle_001"}})
     assert "contraintes" not in run.selected_row("venue")
     assert "autorisé" not in run.summary("").replace("autorisée", "")
 
 
-def test_partial_summary_preserves_document_and_explains_pending_tasks():
+def test_partial_summary_preserves_document_and_explains_pending_tasks() -> None:
+    """Vérifie que la synthèse partielle conserve le document et explique les tâches non résolues."""
     run = EventRun("Synthèse partielle")
     run.remember(tasks=["planning", "venue", "documents"])
     run.record("planning", {"status": "error", "code": "llm_error", "error": "Fournisseur indisponible"})

@@ -1,4 +1,4 @@
-"""Vue Streamlit : couche de présentation au-dessus du contrôleur existant.
+"""Permet d'afficher l'interface Streamlit, couche de présentation (View) au-dessus du contrôleur existant.
 
 Aucune règle métier ici : la vue n'orchestre pas, ne calcule aucun montant et ne choisit
 aucune prestation. Elle appelle `run_conversation` / `continue_conversation` (même chemin que
@@ -13,6 +13,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import streamlit as st
 
@@ -20,6 +21,9 @@ from controller.event_controller import continue_conversation, run_conversation
 from dao.conversation_dao import (CONVERSATIONS_DIR, ConversationError, delete_conversation, list_conversations,
                                   load_conversation, rename_conversation)
 from model import trace
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 
 APP_TITLE = "Event Planner Agent"
@@ -78,8 +82,15 @@ _LABEL = re.compile(r"^([A-ZÀ-ÖØ-Þ][^:,.!?\n]{0,60}?) : ")
 
 # ##### Fonctions pures (testées sans navigateur) #####
 
-def pending_input(conversation):
-    """Question ou validation en attente, telle que l'orchestrateur l'a sauvegardée."""
+def pending_input(conversation: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Renvoie la question ou la validation en attente, telle que l'orchestrateur l'a sauvegardée.
+
+    Args:
+        conversation: Conversation chargée depuis le DAO ; None si aucune n'est ouverte.
+
+    Returns:
+        L'entrée `pending_input` du workflow, ou None s'il n'y a rien en attente.
+    """
     if not conversation:
         return None
     state = conversation.get("event_data") or {}
@@ -87,11 +98,17 @@ def pending_input(conversation):
     return workflow.get("pending_input") if isinstance(workflow, dict) else None
 
 
-def to_markdown(text):
-    """Rendre un texte du backend lisible : lignes conservées, caractères Markdown neutralisés.
+def to_markdown(text: Any) -> str:
+    """Rend un texte du backend lisible : lignes conservées, caractères Markdown neutralisés.
 
     Seule la mise en forme change (libellés « Clé : » en gras, retraits) ; le contenu est
     affiché tel quel, sans recalcul.
+
+    Args:
+        text: Texte produit par le backend (converti en chaîne).
+
+    Returns:
+        Texte Markdown prêt à être affiché.
     """
     lines = str(text).replace("\r\n", "\n").split("\n")
     multiline = sum(1 for line in lines if line.strip()) > 1
@@ -115,21 +132,43 @@ def to_markdown(text):
     return "\n".join(output).strip()
 
 
-def sort_entries(entries):
-    """Dernière modification d'abord (le DAO trie par création)."""
+def sort_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Trie l'historique par dernière modification d'abord (le DAO trie par création).
+
+    Args:
+        entries: Résumés de conversations renvoyés par `list_conversations`.
+
+    Returns:
+        Nouvelle liste triée de la plus récente à la plus ancienne modification.
+    """
     return sorted(entries, key=lambda entry: (datetime.fromisoformat(entry["updated_at"]), entry["conversation_id"]),
                   reverse=True)
 
 
-def short_date(value):
+def short_date(value: str | None) -> str:
+    """Formate une date ISO en date locale courte « jj/mm/aaaa hh:mm ».
+
+    Args:
+        value: Date au format ISO 8601.
+
+    Returns:
+        Date formatée, ou chaîne vide si la valeur est absente ou invalide.
+    """
     try:
         return datetime.fromisoformat(value).astimezone().strftime("%d/%m/%Y %H:%M")
     except (TypeError, ValueError):
         return ""
 
 
-def progress_step(event):
-    """(agent, action) lisible d'une trace réelle ; None pour les traces purement techniques."""
+def progress_step(event: dict[str, Any]) -> tuple[str, str] | None:
+    """Traduit une trace réelle en couple lisible (agent, action).
+
+    Args:
+        event: Trace émise par `model.trace` (clés « agent », « type », « texte », « code »…).
+
+    Returns:
+        Couple (nom affiché de l'agent, action), ou None pour les traces purement techniques.
+    """
     agent, kind, text = event.get("agent"), event.get("type"), str(event.get("texte", ""))
     name = AGENT_LABELS.get(agent, agent)
     if kind == "DEMANDE":
@@ -154,8 +193,15 @@ def progress_step(event):
     return None
 
 
-def step_tokens(step):
-    """(entrée, sortie) des appels au modèle rattachés à une étape, ou None."""
+def step_tokens(step: list[Any]) -> tuple[int, int] | None:
+    """Renvoie les tokens (entrée, sortie) des appels au modèle rattachés à une étape.
+
+    Args:
+        step: Étape [agent, action] ou [agent, action, tokens entrée, tokens sortie].
+
+    Returns:
+        Couple (entrée, sortie), ou None si aucun appel n'est rattaché à l'étape.
+    """
     return (int(step[2]), int(step[3])) if len(step) >= 4 else None
 
 
@@ -166,11 +212,21 @@ class LiveTrace:
     étape visible (l'action que cet appel a décidée). Aucun calcul : valeurs du fournisseur.
     """
 
-    def __init__(self):
-        self.steps, self.pending, self.totals = [], {}, {}
+    def __init__(self) -> None:
+        """Initialise un fil vide : étapes, tokens en attente et totaux par agent."""
+        self.steps: list[list[Any]] = []
+        self.pending: dict[str, tuple[int, int]] = {}
+        self.totals: dict[str, tuple[int, int]] = {}
 
-    def feed(self, event):
-        """Traite une trace ; renvoie l'étape ajoutée, ou None (tokens mis de côté, trace technique…)."""
+    def feed(self, event: dict[str, Any]) -> list[Any] | None:
+        """Traite une trace et ajoute l'étape visible correspondante au fil.
+
+        Args:
+            event: Trace émise par `model.trace`.
+
+        Returns:
+            L'étape ajoutée, ou None (tokens mis de côté, étape répétée, trace technique…).
+        """
         name = AGENT_LABELS.get(event.get("agent"), event.get("agent"))
         if event.get("type") == "LLM":
             used = (int(event.get("prompt_tokens") or 0), int(event.get("completion_tokens") or 0))
@@ -191,20 +247,27 @@ class LiveTrace:
         self.steps.append(entry)
         return entry
 
-    def flush(self):
-        """Fin du tour : les appels sans action visible (échec, interruption) restent comptés."""
+    def flush(self) -> None:
+        """Clôt le tour : les appels sans action visible (échec, interruption) restent comptés."""
         for agent, tokens in list(self.pending.items()):
             self.steps.append([agent, "appel au modèle sans action retenue", *tokens])
         self.pending.clear()
 
-    def total(self):
+    def total(self) -> tuple[int, int]:
+        """Renvoie le total (entrée, sortie) des tokens de tous les agents depuis le début du tour."""
         return tuple(sum(values) for values in zip((0, 0), *self.totals.values()))
 
 
-def group_steps(steps):
-    """Regrouper les étapes consécutives d'un même agent : une bulle par prise de parole.
+def group_steps(steps: list[list[Any]]) -> list[tuple[str, list[tuple[str, tuple[int, int] | None]]]]:
+    """Regroupe les étapes consécutives d'un même agent : une bulle par prise de parole.
 
     Chaque action est un couple (texte, tokens) ; tokens vaut None sans appel rattaché.
+
+    Args:
+        steps: Étapes du fil, dans l'ordre d'émission.
+
+    Returns:
+        Liste de couples (agent, actions) dans l'ordre des prises de parole.
     """
     groups = []
     for step in steps:
@@ -216,13 +279,29 @@ def group_steps(steps):
     return groups
 
 
-def steps_total(steps):
-    """Tokens (entrée, sortie) de toutes les étapes."""
+def steps_total(steps: list[list[Any]]) -> tuple[int, int]:
+    """Additionne les tokens (entrée, sortie) de toutes les étapes.
+
+    Args:
+        steps: Étapes du fil, avec ou sans tokens rattachés.
+
+    Returns:
+        Couple (tokens d'entrée, tokens de sortie).
+    """
     return tuple(sum(values) for values in zip((0, 0), *(step_tokens(s) for s in steps if step_tokens(s))))
 
 
-def timeline_label(steps, seconds, failed):
-    """Ligne unique affichée une fois le tour terminé (durée mesurée, agents, étapes et tokens réels)."""
+def timeline_label(steps: list[list[Any]], seconds: float, failed: bool) -> str:
+    """Compose la ligne affichée une fois le tour terminé (durée mesurée, agents, étapes et tokens réels).
+
+    Args:
+        steps: Étapes du fil du tour.
+        seconds: Durée mesurée du tour, en secondes.
+        failed: Vrai si le tour a échoué ou a été interrompu.
+
+    Returns:
+        Libellé résumant le tour.
+    """
     agents, count = len({step[0] for step in steps}), len(steps)
     duration = f"{max(1, round(seconds))} s"
     head = f"Échec après {duration}" if failed else f"Organisation terminée en {duration}"
@@ -232,7 +311,8 @@ def timeline_label(steps, seconds, failed):
     return label + (f" · {_count(prompt + completion)} tokens" if prompt or completion else "")
 
 
-def _escape(text):
+def _escape(text: Any) -> str:
+    """Neutralise les caractères spéciaux Markdown d'un texte."""
     return _MD_SPECIAL.sub(r"\\\1", str(text))
 
 
@@ -242,33 +322,55 @@ USAGE_COLUMNS = ("Agent", "Appels", "Tokens entrée", "Tokens sortie")
 COST_COLUMN = "Coût estimé (USD)"
 
 
-def message_usage(message):
-    """Consommation sauvegardée d'une réponse (clé « usage »), ou None pour les anciens messages."""
+def message_usage(message: Any) -> dict[str, Any] | None:
+    """Renvoie la consommation sauvegardée d'une réponse (clé « usage »).
+
+    Args:
+        message: Message de la conversation.
+
+    Returns:
+        Le dictionnaire « usage », ou None pour les anciens messages ou un format invalide.
+    """
     usage = message.get("usage") if isinstance(message, dict) else None
     if not isinstance(usage, dict) or not isinstance(usage.get("total"), dict):
         return None
     return usage
 
 
-def _count(value):
+def _count(value: int | float | None) -> str:
+    """Formate un nombre entier avec une espace fine comme séparateur de milliers."""
     return f"{int(value or 0):,}".replace(",", "\u202f")  # séparateur de milliers : espace fine
 
 
-def usage_summary(usage):
-    """Une ligne : appels et tokens d'entrée / sortie, valeurs sauvegardées telles quelles."""
+def usage_summary(usage: dict[str, Any]) -> str:
+    """Résume en une ligne les appels et tokens d'entrée / sortie, valeurs sauvegardées telles quelles.
+
+    Args:
+        usage: Consommation sauvegardée (clé « total » obligatoire).
+
+    Returns:
+        Ligne de résumé.
+    """
     total = usage["total"]
     calls = int(total.get("calls") or 0)
     return (f"{_count(calls)} appel{'s' if calls > 1 else ''} · {_count(total.get('prompt_tokens'))} tokens en entrée · "
             f"{_count(total.get('completion_tokens'))} tokens en sortie")
 
 
-def _agent_priced(usage):
-    """Au moins un agent chiffré : avec deux modèles, l'un peut avoir un tarif sans l'autre."""
+def _agent_priced(usage: dict[str, Any]) -> bool:
+    """Indique si au moins un agent est chiffré : avec deux modèles, l'un peut avoir un tarif sans l'autre."""
     return any(stats.get("cost") is not None for stats in (usage.get("agents") or {}).values())
 
 
-def usage_cost(usage):
-    """Coût estimé sauvegardé, avec sa réserve ; None si aucun prix n'était configuré."""
+def usage_cost(usage: dict[str, Any]) -> str | None:
+    """Renvoie le coût estimé sauvegardé, avec sa réserve.
+
+    Args:
+        usage: Consommation sauvegardée (clé « total » obligatoire).
+
+    Returns:
+        Phrase de coût (ou d'absence de total si un tarif manque), None si aucun prix n'était configuré.
+    """
     cost = usage["total"].get("cost")
     if cost is None:
         if _agent_priced(usage):
@@ -277,8 +379,15 @@ def usage_cost(usage):
     return f"Coût estimé : {cost:.6f} USD — estimation, pas une facture."
 
 
-def usage_rows(usage):
-    """Détail par agent (noms affichés comme dans le fil) ; colonne de coût dès qu'un agent est chiffré."""
+def usage_rows(usage: dict[str, Any]) -> list[dict[str, Any]]:
+    """Construit le détail par agent (noms affichés comme dans le fil).
+
+    Args:
+        usage: Consommation sauvegardée ou cumulée.
+
+    Returns:
+        Une ligne par agent ; colonne de coût dès qu'un agent est chiffré.
+    """
     priced = usage["total"].get("cost") is not None or _agent_priced(usage)
     rows = []
     for agent, stats in (usage.get("agents") or {}).items():
@@ -291,11 +400,17 @@ def usage_rows(usage):
     return rows
 
 
-def conversation_usage(conversation):
-    """Cumul des « usage » de toutes les réponses ; None si aucune n'en a.
+def conversation_usage(conversation: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Cumule les « usage » de toutes les réponses d'une conversation.
 
     Somme des valeurs sauvegardées, sans aucun prix : le coût cumulé n'existe que si chaque
     demande avait un coût (sinon il serait sous-estimé).
+
+    Args:
+        conversation: Conversation chargée ; None si aucune n'est ouverte.
+
+    Returns:
+        Dictionnaire {« requests », « agents », « total »}, ou None si aucune réponse n'a de consommation.
     """
     usages = [usage for usage in map(message_usage, (conversation or {}).get("messages", [])) if usage]
     if not usages:
@@ -319,13 +434,27 @@ def conversation_usage(conversation):
     return {"requests": len(usages), "agents": agents, "total": total}
 
 
-def is_conflict(error):
-    """Erreur du verrouillage optimiste du DAO (copie en mémoire plus ancienne que le fichier)."""
+def is_conflict(error: Exception) -> bool:
+    """Indique si l'erreur vient du verrouillage optimiste du DAO (copie en mémoire plus ancienne).
+
+    Args:
+        error: Erreur levée par le DAO ou le contrôleur.
+
+    Returns:
+        Vrai s'il s'agit d'un conflit de modification.
+    """
     return "modifiée ailleurs" in str(error)
 
 
-def history_signature(directory=None):
-    """Noms et dates des fichiers : relire le dossier seulement s'il a changé."""
+def history_signature(directory: Path | str | None = None) -> tuple[tuple[str, int], ...]:
+    """Calcule la signature du dossier (noms et dates des fichiers) : le relire seulement s'il a changé.
+
+    Args:
+        directory: Dossier des conversations ; celui du projet si None.
+
+    Returns:
+        Couples (nom, date de modification en ns) des fichiers JSON triés, ou tuple vide si illisible.
+    """
     root = Path(directory) if directory is not None else CONVERSATIONS_DIR
     try:
         with os.scandir(root) as entries:
@@ -337,11 +466,13 @@ def history_signature(directory=None):
 
 # ##### État d'interface #####
 
-def _directory():
+def _directory() -> str | None:
+    """Renvoie le dossier des conversations choisi pour la session (tests), ou None pour celui du projet."""
     return st.session_state.get("conversations_dir")
 
 
-def _init_state():
+def _init_state() -> None:
+    """Initialise l'état d'affichage au premier passage et rouvre la conversation indiquée dans l'URL."""
     state = st.session_state
     if "conversation" in state:
         return
@@ -356,7 +487,8 @@ def _init_state():
             state.notice = str(error)
 
 
-def _history():
+def _history() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Renvoie l'historique trié et les fichiers illisibles, relus seulement si le dossier a changé."""
     signature = history_signature(_directory())
     cached = st.session_state.history
     if cached is None or cached[0] != signature:
@@ -369,14 +501,16 @@ def _history():
     return cached[1], cached[2]
 
 
-def _new_conversation():
+def _new_conversation() -> None:
+    """Ferme la conversation active pour en commencer une nouvelle (ignoré pendant un traitement)."""
     if st.session_state.busy:
         return
     st.session_state.update(conversation=None, notice=None, warning=None)
     st.query_params.clear()
 
 
-def _open_conversation(conversation_id):
+def _open_conversation(conversation_id: str) -> None:
+    """Charge une conversation de l'historique et la rend active, sans aucun appel LLM."""
     state = st.session_state
     if state.busy or (state.conversation and state.conversation["conversation_id"] == conversation_id):
         return
@@ -391,24 +525,27 @@ def _open_conversation(conversation_id):
 MENU_OPTIONS = {"rename": ":material/edit: Renommer", "delete": ":material/delete: Supprimer"}
 
 
-def _on_menu(conversation_id):
-    """Le menu « ⋯ » ouvre une boîte de dialogue ; rien n'est modifié sans confirmation."""
+def _on_menu(conversation_id: str) -> None:
+    """Ouvre la boîte de dialogue choisie dans le menu « ⋯ » ; rien n'est modifié sans confirmation."""
     choice = st.session_state.get("menu_" + conversation_id)
     if choice in MENU_OPTIONS and not st.session_state.busy:
         st.session_state.dialog = (choice, conversation_id)
 
 
-def _close_dialog():
+def _close_dialog() -> None:
+    """Ferme la boîte de dialogue ouverte."""
     st.session_state.dialog = None
 
 
-def _is_active(conversation_id):
+def _is_active(conversation_id: str) -> bool:
+    """Indique si la conversation donnée est la conversation active."""
     conversation = st.session_state.conversation
     return bool(conversation) and conversation["conversation_id"] == conversation_id
 
 
 @st.dialog("Renommer la conversation", on_dismiss=_close_dialog)
-def _rename_dialog(conversation_id, title):
+def _rename_dialog(conversation_id: str, title: str) -> None:
+    """Affiche la boîte de dialogue de renommage et enregistre le nouveau titre via le DAO."""
     with st.form("rename_form", border=False):
         new_title = st.text_input("Nouveau titre", value=title, max_chars=80, key="rename_title")
         submitted = st.form_submit_button("Renommer", type="primary")
@@ -425,7 +562,8 @@ def _rename_dialog(conversation_id, title):
 
 
 @st.dialog("Supprimer la conversation", on_dismiss=_close_dialog)
-def _delete_dialog(conversation_id, title):
+def _delete_dialog(conversation_id: str, title: str) -> None:
+    """Affiche la boîte de dialogue de suppression ; le fichier n'est supprimé qu'après confirmation."""
     st.markdown(f"Supprimer définitivement **{_escape(title)}** ?")
     st.caption("Les messages, décisions et brouillons de cette conversation seront perdus.")
     with st.container(horizontal=True, horizontal_alignment="right"):
@@ -447,7 +585,8 @@ def _delete_dialog(conversation_id, title):
             st.rerun()
 
 
-def _dialogs(entries):
+def _dialogs(entries: list[dict[str, Any]]) -> None:
+    """Ouvre la boîte de dialogue demandée si sa conversation figure encore dans l'historique."""
     dialog = st.session_state.dialog
     if not dialog or st.session_state.busy:
         return
@@ -459,15 +598,16 @@ def _dialogs(entries):
     (_rename_dialog if kind == "rename" else _delete_dialog)(conversation_id, entry["title"])
 
 
-def _queue(text):
-    """Mettre un message en file : exécuté une seule fois, au prochain passage du script."""
+def _queue(text: str | None) -> None:
+    """Met un message en file : il est exécuté une seule fois, au prochain passage du script."""
     state = st.session_state
     if state.busy or not isinstance(text, str) or not text.strip():
         return
     state.update(queued=text, busy=True, notice=None, warning=None)
 
 
-def _on_chat_submit():
+def _on_chat_submit() -> None:
+    """Met en file le message saisi dans la zone de saisie."""
     _queue(st.session_state.get("chat_text"))
 
 
@@ -501,7 +641,8 @@ STYLE = """
 """
 
 
-def _sidebar():
+def _sidebar() -> list[dict[str, Any]]:
+    """Affiche la barre latérale (bannière, nouvelle conversation, historique) et renvoie l'historique."""
     state = st.session_state
     _banner()
     st.markdown(f"### {APP_TITLE}")
@@ -533,8 +674,16 @@ def _sidebar():
 
 
 @st.cache_resource
-def round_logo(size=256, threshold=60):
-    """Logo du projet dans un disque violet (palette de la bannière) ; None si le fichier manque."""
+def round_logo(size: int = 256, threshold: int = 60) -> "Image.Image | None":
+    """Place le logo du projet dans un disque violet (palette de la bannière).
+
+    Args:
+        size: Côté de l'image produite, en pixels.
+        threshold: Opacité minimale (0-255) d'un pixel pour délimiter le logo lors du recadrage.
+
+    Returns:
+        Image RGBA mise en cache, ou None si le fichier du logo manque.
+    """
     if not LOGO.exists():
         return None
     from PIL import Image, ImageDraw
@@ -550,8 +699,15 @@ def round_logo(size=256, threshold=60):
     return disc
 
 
-def agent_avatar(agent):
-    """Avatar d'un agent : le logo rond pour l'orchestrateur, une icône Material pour les autres."""
+def agent_avatar(agent: str) -> "Image.Image | str":
+    """Choisit l'avatar d'un agent : le logo rond pour l'orchestrateur, une icône Material pour les autres.
+
+    Args:
+        agent: Nom affiché de l'agent.
+
+    Returns:
+        Image du logo, ou code d'icône Material.
+    """
     if agent == "Supervisor":
         logo = round_logo()
         if logo is not None:
@@ -559,15 +715,29 @@ def agent_avatar(agent):
     return AGENT_ICONS.get(agent, DEFAULT_ICON)
 
 
-def token_note(tokens):
-    """Tokens d'une action, en gris : entrée · sortie."""
+def token_note(tokens: tuple[int, int]) -> str:
+    """Formate en gris les tokens d'une action : entrée · sortie.
+
+    Args:
+        tokens: Couple (tokens d'entrée, tokens de sortie).
+
+    Returns:
+        Texte Markdown Streamlit coloré en gris.
+    """
     return f":gray[{_count(tokens[0])} entrée · {_count(tokens[1])} sortie]"
 
 
-def bubble_markdown(agent, actions, cumulative=None):
-    """Nom coloré (et cumul de l'agent) puis actions, dans un seul bloc Markdown serré.
+def bubble_markdown(agent: str, actions: list[str | tuple[str, tuple[int, int] | None]],
+                    cumulative: tuple[int, int] | None = None) -> str:
+    """Compose une bulle : nom coloré (et cumul de l'agent) puis actions, dans un seul bloc Markdown serré.
 
-    actions : textes, ou couples (texte, tokens) dont les tokens s'affichent en gris.
+    Args:
+        agent: Nom affiché de l'agent.
+        actions: Textes, ou couples (texte, tokens) dont les tokens s'affichent en gris.
+        cumulative: Tokens (entrée, sortie) cumulés de l'agent ; aucun cumul affiché si None.
+
+    Returns:
+        Bloc Markdown de la bulle.
     """
     header = f":{AGENT_COLORS.get(agent, 'gray')}[**{_escape(agent)}**]"
     if cumulative and any(cumulative):
@@ -579,8 +749,8 @@ def bubble_markdown(agent, actions, cumulative=None):
     return "  \n".join(lines)
 
 
-def _timeline(last):
-    """Fil des agents du dernier tour, replié sur une ligne ; un clic l'ouvre."""
+def _timeline(last: dict[str, Any]) -> None:
+    """Affiche le fil des agents du dernier tour, replié sur une ligne ; un clic l'ouvre."""
     status = st.container(key="agents_saved").status(
         timeline_label(last["steps"], last["seconds"], last["failed"]), type="compact",
         state="error" if last["failed"] else "complete", expanded=False)
@@ -593,8 +763,8 @@ def _timeline(last):
             bubble_markdown(agent, actions, running[agent]))
 
 
-def _usage_details(usage, *, label):
-    """Totaux, tableau par agent et coût éventuel, lus tels quels dans les valeurs sauvegardées."""
+def _usage_details(usage: dict[str, Any], *, label: str) -> None:
+    """Affiche totaux, tableau par agent et coût éventuel, lus tels quels dans les valeurs sauvegardées."""
     st.caption(usage_summary(usage))
     rows = usage_rows(usage)
     if rows:
@@ -607,8 +777,8 @@ def _usage_details(usage, *, label):
         st.caption(cost)
 
 
-def _usage_expander(usage):
-    """Consommation d'une réponse, repliée sous celle-ci."""
+def _usage_expander(usage: dict[str, Any]) -> None:
+    """Affiche la consommation d'une réponse, repliée sous celle-ci."""
     total = usage["total"]
     tokens = int(total.get("prompt_tokens") or 0) + int(total.get("completion_tokens") or 0)
     with st.expander(f"Consommation · {_count(tokens)} tokens", icon=":material/data_usage:"):
@@ -621,7 +791,9 @@ def _usage_expander(usage):
             st.caption(" · ".join(details))
 
 
-def _message(role, content, *, card=None, timeline=None, usage=None):
+def _message(role: str, content: str, *, card: str | None = None, timeline: dict[str, Any] | None = None,
+             usage: dict[str, Any] | None = None) -> None:
+    """Affiche un message du chat, avec fil des agents, carte de validation et consommation éventuels."""
     avatar = agent_avatar("Supervisor") if role == "assistant" else None
     with st.chat_message(role, avatar=avatar):
         if timeline:
@@ -636,7 +808,8 @@ def _message(role, content, *, card=None, timeline=None, usage=None):
             _usage_expander(usage)
 
 
-def _pending_controls(conversation):
+def _pending_controls(conversation: dict[str, Any]) -> None:
+    """Affiche les boutons d'approbation ou l'invite de réponse pour la demande en attente."""
     pending = pending_input(conversation)
     if not pending or st.session_state.busy or conversation["status"] != "waiting":
         return
@@ -656,8 +829,8 @@ def _pending_controls(conversation):
                "Rien n'est approuvé sans votre clic ; aucun email n'est envoyé.")
 
 
-def _execute(request):
-    """Un tour synchrone via le contrôleur existant ; chaque trace réelle s'ajoute au fil des agents."""
+def _execute(request: str) -> None:
+    """Exécute un tour synchrone via le contrôleur ; chaque trace réelle s'ajoute au fil des agents."""
     state = st.session_state
     events, live, current = [], LiveTrace(), {"agent": None, "slot": None, "actions": []}
     shown = live.steps
@@ -665,11 +838,13 @@ def _execute(request):
     with st.chat_message("assistant", avatar=agent_avatar("Supervisor")):
         status = st.container(key="agents_live").status(f":shimmer[{RUNNING_LABEL}]", type="compact", expanded=True)
 
-        def refresh_bubble():
+        def refresh_bubble() -> None:
+            """Réaffiche la bulle de l'agent courant avec ses actions et son cumul de tokens."""
             current["slot"].markdown(bubble_markdown(current["agent"], current["actions"],
                                                      live.totals.get(current["agent"])))
 
-        def listen(event):
+        def listen(event: dict[str, Any]) -> None:
+            """Reçoit chaque trace : la mémorise (tronquée) et met à jour le fil et les tokens en direct."""
             events.append({key: event.get(key) for key in ("heure", "agent", "type")}
                           | {"texte": trace.reduce_text(event.get("texte", ""), 300)})
             count_before = len(live.steps)
@@ -721,8 +896,8 @@ def _execute(request):
         st.query_params["c"] = result["conversation_id"]
 
 
-def _reload_after_conflict(conversation_id):
-    """Copie obsolète (autre onglet, terminal) : relire le fichier, prévenir, ne rien rejouer.
+def _reload_after_conflict(conversation_id: str) -> None:
+    """Relit le fichier d'une copie obsolète (autre onglet, terminal), prévient et ne rejoue rien.
 
     Le message ou la validation n'est jamais renvoyé automatiquement : un « oui » rejoué
     pourrait approuver un contenu différent de celui que l'utilisateur a vu.
@@ -735,8 +910,8 @@ def _reload_after_conflict(conversation_id):
         state.notice = str(error)
 
 
-def _technical_details(conversation):
-    """Contenu du bouton « + » : traces tronquées du dernier échange et état sauvegardé."""
+def _technical_details(conversation: dict[str, Any] | None) -> None:
+    """Affiche le contenu du bouton « + » : consommation, traces tronquées et état sauvegardé."""
     if not conversation:
         st.caption("Aucune conversation ouverte.")
         return
@@ -759,8 +934,8 @@ def _technical_details(conversation):
     st.json(conversation["event_data"], expanded=False)
 
 
-def _input_bar(conversation):
-    """Barre épinglée en bas de la zone principale : « + » (détails techniques) puis la saisie."""
+def _input_bar(conversation: dict[str, Any] | None) -> None:
+    """Affiche la barre épinglée en bas de la zone principale : « + » (détails techniques) puis la saisie."""
     with st.bottom:
         with st.container(horizontal=True, vertical_alignment="bottom", gap="small"):
             with st.popover("", icon=":material/add:", help="Détails techniques",
@@ -770,12 +945,13 @@ def _input_bar(conversation):
                           disabled=st.session_state.busy)
 
 
-def _on_example():
+def _on_example() -> None:
+    """Met en file la demande associée à l'exemple cliqué."""
     _queue(EXAMPLES.get(st.session_state.get("examples")))
 
 
-def _welcome():
-    """Nouvelle conversation : titre, exemples cliquables et saisie centrés dans la page."""
+def _welcome() -> None:
+    """Affiche l'accueil d'une nouvelle conversation : titre, exemples cliquables et saisie centrés."""
     st.space("large")
     _, center, _ = st.columns([1, 4, 1])
     with center:
@@ -791,13 +967,15 @@ def _welcome():
                    text_alignment="center")
 
 
-def _banner():
+def _banner() -> None:
+    """Affiche la bannière en haut de la barre latérale si l'image existe."""
     if BANNER.exists():
         with st.container(key="banner"):
             st.image(str(BANNER), width="stretch", alt="Bannière : guirlande lumineuse, boule disco et coupes de champagne")
 
 
-def _chat():
+def _chat() -> None:
+    """Affiche la zone principale : conversation, validations en attente et exécution du message en file."""
     state = st.session_state
     conversation = state.conversation
     if not conversation and not state.queued:
@@ -847,8 +1025,8 @@ def _chat():
         st.rerun()
 
 
-def render():
-    """Point d'entrée de la vue ; appelé à chaque passage du script Streamlit.
+def render() -> None:
+    """Affiche toute l'interface ; point d'entrée de la vue, appelé à chaque passage du script Streamlit.
 
     Zone gauche : barre latérale native (bannière, puis navigation ; fond légèrement teinté
     via .streamlit/config.toml).

@@ -1,5 +1,6 @@
-"""
-list des promptes pour chaque ia saus orchestrateur !!
+"""Prompts système des agents spécialisés (budgétaire, rédacteur, planning, décisionnel), hors orchestrateur.
+
+Le prompt de l'orchestrateur (PROMPT_SUPERVISOR) est défini ailleurs.
 """
 
 possible_budgetary_subject = {
