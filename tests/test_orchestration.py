@@ -1,10 +1,16 @@
-"""Scénarios métier sans réseau ni facturation LLM."""
+"""Permet de tester les scénarios métier de l'orchestration sans réseau ni facturation LLM.
+
+Le LLM, la météo et l'approbation humaine sont simulés pour vérifier la délégation du Supervisor,
+la validation des exigences, la recherche dans les catalogues, le budget, la rédaction des emails
+et la synthèse finale produite par Python.
+"""
 
 import copy
 import json
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -23,20 +29,27 @@ WEATHER_FORECAST = {"temperature_min": 3.4, "temperature_max": 7.3, "precipitati
                     "rain_probability": 20, "wind_max_kmh": 20.2, "weather_code": 3}
 
 
-def message(content=None, *calls):
+def message(content: str | None = None, *calls: SimpleNamespace) -> SimpleNamespace:
+    """Construit une réponse LLM simulée avec un contenu et d'éventuels appels d'outils."""
     return SimpleNamespace(content=content, tool_calls=list(calls) or None)
 
 
-def call(name, **arguments):
+def call(name: str, **arguments: Any) -> SimpleNamespace:
+    """Construit un appel d'outil simulé dont les arguments sont encodés en JSON."""
     return SimpleNamespace(id=name + str(len(encode(arguments))),
                            function=SimpleNamespace(name=name, arguments=encode(arguments)))
 
 
 @pytest.fixture(autouse=True)
-def quiet_and_fixed_date(monkeypatch):
+def quiet_and_fixed_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fige la date du jour, coupe les traces et interdit tout appel LLM non simulé."""
+
     class Today(date):
+        """Date dont le jour courant est figé au 24 novembre 2026."""
+
         @classmethod
-        def today(cls):
+        def today(cls) -> "Today":
+            """Renvoie la date figée du 24 novembre 2026."""
             return cls(2026, 11, 24)
 
     monkeypatch.setattr(event_state, "date", Today)
@@ -45,7 +58,8 @@ def quiet_and_fixed_date(monkeypatch):
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=AssertionError("LLM non simulé")))
 
 
-def select_first(messages, **kwargs):
+def select_first(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+    """Simule un spécialiste qui choisit le premier candidat (après une recherche s'il n'y en a aucun)."""
     payload = json.loads(messages[1]["content"])
     candidates = payload["search"]["candidates"]
     if not candidates:
@@ -61,14 +75,17 @@ def select_first(messages, **kwargs):
     return message(encode(selected))
 
 
-def prepared(requirements=None, tasks=None):
+def prepared(requirements: dict[str, Any] | None = None, tasks: list[str] | None = None) -> EventRun:
+    """Crée un EventRun de test avec les exigences et les tâches données (salle par défaut)."""
     run = EventRun("Demande de test")
     run.remember(requirements or {}, tasks or ["venue"])
     return run
 
 
 @pytest.mark.parametrize("nested,top", [(False, ["planning"]), (True, None), (True, ["planning"])])
-def test_delegation_tasks_normalization_needs_no_llm_repair(monkeypatch, nested, top):
+def test_delegation_tasks_normalization_needs_no_llm_repair(
+        monkeypatch: pytest.MonkeyPatch, nested: bool, top: list[str] | None) -> None:
+    """Vérifie que les tâches imbriquées dans les exigences sont normalisées sans réparation LLM."""
     run = EventRun("Une date")
     _, _, planning, _ = create_all_agents()
     requirements = {"city": "Namur", **({"tasks": ["planning"]} if nested else {})}
@@ -81,7 +98,8 @@ def test_delegation_tasks_normalization_needs_no_llm_repair(monkeypatch, nested,
     chat.assert_called_once()
 
 
-def test_delegation_tasks_order_is_not_a_conflict():
+def test_delegation_tasks_order_is_not_a_conflict() -> None:
+    """Vérifie que les mêmes tâches dans un ordre différent ne sont pas un conflit."""
     run = EventRun("test")
     run.remember({"tasks": ["venue", "planning"]}, ["planning", "venue"])
     assert set(run.event_data["tasks"]) == {"venue", "planning"}
@@ -89,7 +107,9 @@ def test_delegation_tasks_order_is_not_a_conflict():
 
 @pytest.mark.parametrize("nested,top", [(["planning"], ["venue"]), (["planning"], []),
                                        ([], None), ("planning", None), (["unknown"], None)])
-def test_delegation_tasks_conflicts_or_invalid_values_are_not_silently_merged(monkeypatch, nested, top):
+def test_delegation_tasks_conflicts_or_invalid_values_are_not_silently_merged(
+        monkeypatch: pytest.MonkeyPatch, nested: list[str] | str, top: list[str] | None) -> None:
+    """Vérifie que des tâches contradictoires ou invalides sont refusées sans appel LLM."""
     run = EventRun("test")
     _, _, planning, _ = create_all_agents()
     result = run.delegate(planning, "Date", "planning", requirements={"tasks": nested}, tasks=top)
@@ -98,14 +118,16 @@ def test_delegation_tasks_conflicts_or_invalid_values_are_not_silently_merged(mo
     agent_module.chat.assert_not_called()
 
 
-def test_tasks_recovery_does_not_weaken_business_validation():
+def test_tasks_recovery_does_not_weaken_business_validation() -> None:
+    """Vérifie que la récupération des tâches n'affaiblit pas la validation des champs inconnus ou de l'effectif."""
     with pytest.raises(ValueError, match="inconnus"):
         EventRun("test").remember({"tasks": ["planning"], "unknown": True})
     with pytest.raises(ValueError, match="Effectif"):
         EventRun("test").remember({"tasks": ["planning"], "guests": -1})
 
 
-def simulate_weather_http(monkeypatch):
+def simulate_weather_http(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Simule les réponses HTTP de géocodage et de prévision Open-Meteo pour Namur."""
     geo = Mock()
     geo.json.return_value = {"results": [{"name": "Namur", "country": "Belgique", "latitude": 50.46, "longitude": 4.86}]}
     forecast = Mock()
@@ -117,7 +139,8 @@ def simulate_weather_http(monkeypatch):
     return get
 
 
-def test_weather_captured_from_validated_api_shared_and_deduplicated(monkeypatch):
+def test_weather_captured_from_validated_api_shared_and_deduplicated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que la météo validée est capturée une seule fois, partagée avec la salle et résumée."""
     run = prepared({"city": "Namur"}, ["planning", "venue"])
     _, _, planning, _ = create_all_agents()
     original = planning.fonctions
@@ -138,14 +161,16 @@ def test_weather_captured_from_validated_api_shared_and_deduplicated(monkeypatch
     assert "weather" not in run.context("provider")
 
 
-def test_decision_agent_receives_forecast_without_relaxing_constraints(monkeypatch):
+def test_decision_agent_receives_forecast_without_relaxing_constraints(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'agent de décision reçoit la prévision sans que les contraintes soient relâchées."""
     run = prepared({"city": "Namur", "guests": 100, "planning": {
         "start": "2026-12-05T20:00", "end": "2026-12-05T23:00"}}, ["venue"])
     simulate_weather_http(monkeypatch)
     run.observe_weather("2026-12-05", "Namur")
     _, _, _, decision = create_all_agents()
 
-    def choose(messages, **kwargs):
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Vérifie la météo et les filtres transmis puis choisit le premier candidat."""
         payload = json.loads(messages[1]["content"])
         assert payload["weather"]["forecast"] == WEATHER_FORECAST
         assert payload["filters"]["guests"] == 100
@@ -157,7 +182,8 @@ def test_decision_agent_receives_forecast_without_relaxing_constraints(monkeypat
 
 
 @pytest.mark.parametrize("failure", ["api_error", "horizon"])
-def test_weather_unavailable_is_stored_without_blocking_planning(monkeypatch, failure):
+def test_weather_unavailable_is_stored_without_blocking_planning(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Vérifie qu'une météo indisponible est mémorisée sans nouvel appel API ni blocage du planning."""
     run = prepared({"city": "Namur"}, ["planning"])
     _, _, planning, _ = create_all_agents()
     monkeypatch.setattr(tools, "date", event_state.date)
@@ -177,14 +203,17 @@ def test_weather_unavailable_is_stored_without_blocking_planning(monkeypatch, fa
 
 
 @pytest.mark.parametrize("city,day", [("Dinant", "2026-12-05"), ("Namur", "2026-12-06"), ("Namur", None)])
-def test_weather_not_forwarded_for_another_city_or_date(monkeypatch, city, day):
+def test_weather_not_forwarded_for_another_city_or_date(
+        monkeypatch: pytest.MonkeyPatch, city: str, day: str | None) -> None:
+    """Vérifie que la météo n'est pas transmise à la salle pour une autre ville ou une autre date."""
     run = prepared({"city": city, **({"date": day} if day else {})})
     simulate_weather_http(monkeypatch)
     run.observe_weather("2026-12-05", "Namur")
     assert "weather" not in run.context("venue")
 
 
-def test_no_weather_call_or_summary_when_planning_does_not_need_it(monkeypatch):
+def test_no_weather_call_or_summary_when_planning_does_not_need_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'aucun appel ni résumé météo n'a lieu quand le planning n'en a pas besoin."""
     run = prepared({}, ["planning"])
     _, _, planning, _ = create_all_agents()
     get = Mock()
@@ -198,7 +227,9 @@ def test_no_weather_call_or_summary_when_planning_does_not_need_it(monkeypatch):
 
 @pytest.mark.parametrize("location", ["Uniquement à Namur", "Obligatoirement dans la commune de Namur",
                                       "Pas en dehors de Namur", "Autour de Namur, mais uniquement à Namur"])
-def test_strict_city_never_expands_even_when_province_has_candidates(monkeypatch, location):
+def test_strict_city_never_expands_even_when_province_has_candidates(
+        monkeypatch: pytest.MonkeyPatch, location: str) -> None:
+    """Vérifie qu'une ville imposée n'est jamais élargie à la province, même s'il y a des candidats."""
     run = EventRun("Soirée étudiante. " + location)
     run.remember({"city": "Namur", "guests": 120, "planning": STUDENT_PLANNING}, ["venue"])
     _, _, _, decision = create_all_agents()
@@ -209,12 +240,15 @@ def test_strict_city_never_expands_even_when_province_has_candidates(monkeypatch
 
 
 @pytest.mark.parametrize("location", ["Dans le coin de Namur", "Autour de Namur", "Près de Namur", "Dans les environs de Namur"])
-def test_soft_city_expands_to_same_province_and_preserves_actual_commune(monkeypatch, location):
+def test_soft_city_expands_to_same_province_and_preserves_actual_commune(
+        monkeypatch: pytest.MonkeyPatch, location: str) -> None:
+    """Vérifie qu'une ville souple s'élargit à la province en conservant la commune réelle de la salle."""
     run = EventRun("Soirée étudiante. " + location)
     run.remember({"guests": 120, "planning": STUDENT_PLANNING}, ["venue"])
     _, _, _, decision = create_all_agents()
 
-    def choose(messages, **kwargs):
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Vérifie la recherche élargie à Dinant puis choisit le premier candidat."""
         payload = json.loads(messages[1]["content"])
         assert payload["filters"]["city"] == "Namur"
         assert payload["location_search"]["selected_city"] == "Dinant"
@@ -236,7 +270,8 @@ def test_soft_city_expands_to_same_province_and_preserves_actual_commune(monkeyp
     chat.assert_called_once()
 
 
-def test_soft_city_keeps_local_results_before_considering_province(monkeypatch):
+def test_soft_city_keeps_local_results_before_considering_province(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une ville souple garde les résultats locaux avant d'envisager la province."""
     run = EventRun("Anniversaire autour de Namur")
     run.remember({"event_type": "anniversaire", "guests": 100}, ["venue"])
     _, _, _, decision = create_all_agents()
@@ -251,7 +286,9 @@ def test_soft_city_keeps_local_results_before_considering_province(monkeypatch):
     {"venue_filters": {"max_budget": 1}}, {"venue_filters": {"space_type": "exterieur"}},
     {"planning": {"start": "2026-12-05T22:00", "end": "2026-12-06T06:00"}},
 ])
-def test_expansion_cannot_bypass_capacity_ids_budget_space_or_hours(monkeypatch, requirements):
+def test_expansion_cannot_bypass_capacity_ids_budget_space_or_hours(
+        monkeypatch: pytest.MonkeyPatch, requirements: dict[str, Any]) -> None:
+    """Vérifie que l'élargissement ne contourne ni capacité, ni identifiants, ni budget, ni espace, ni horaires."""
     run = EventRun("Soirée étudiante autour de Namur")
     run.remember({"guests": 120, "planning": STUDENT_PLANNING, **requirements}, ["venue"])
     _, _, _, decision = create_all_agents()
@@ -261,7 +298,8 @@ def test_expansion_cannot_bypass_capacity_ids_budget_space_or_hours(monkeypatch,
     agent_module.chat.assert_not_called()
 
 
-def test_expansion_allows_previously_selected_provider_without_exclusivity(monkeypatch):
+def test_expansion_allows_previously_selected_provider_without_exclusivity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'élargissement conserve le prestataire déjà choisi, faute d'exclusivité de la salle."""
     run = EventRun("Soirée étudiante autour de Namur")
     run.remember({"guests": 120, "planning": STUDENT_PLANNING, "province": "Namur"}, ["venue", "provider"])
     run.record("provider", {"status": "success", "result": {"id": "002", "kit_id": 1}})
@@ -272,12 +310,14 @@ def test_expansion_allows_previously_selected_provider_without_exclusivity(monke
     assert run.event_data["tasks"]["provider"]["status"] == "success"
 
 
-def test_expansion_cannot_be_redirected_to_another_province_by_tool(monkeypatch):
+def test_expansion_cannot_be_redirected_to_another_province_by_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un appel d'outil ne peut pas rediriger la recherche élargie vers une autre province."""
     run = EventRun("Soirée étudiante autour de Namur")
     run.remember({"guests": 120, "planning": STUDENT_PLANNING, "province": "Namur"}, ["venue"])
     _, _, _, decision = create_all_agents()
 
-    def fake(messages, **kwargs):
+    def fake(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Demande le Hainaut, vérifie le refus des filtres puis choisit une salle namuroise."""
         if len(messages) == 2:
             return message(None, call("get_venues", province="Hainaut"))
         observation = json.loads(messages[-1]["content"])
@@ -289,7 +329,8 @@ def test_expansion_cannot_be_redirected_to_another_province_by_tool(monkeypatch)
     assert run.selected_row("venue")["lieux"]["province"] == "Namur"
 
 
-def test_unknown_soft_city_does_not_fall_back_to_entire_country(monkeypatch):
+def test_unknown_soft_city_does_not_fall_back_to_entire_country(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une ville inconnue ne provoque pas de repli sur tout le pays."""
     run = prepared({"city": "Ville inconnue", "location_scope": "city"})
     _, _, _, decision = create_all_agents()
     assert run.delegate(decision, "Salle", "venue")["status"] == "no_match"
@@ -303,7 +344,9 @@ STUDENT_REQUEST = ("On aimerait faire une grosse soirée entre étudiants dans l
 
 
 @pytest.mark.parametrize("compatible_venue", [True, False])
-def test_real_student_request_integration_with_structural_fix_weather_finance_and_geography(monkeypatch, compatible_venue):
+def test_real_student_request_integration_with_structural_fix_weather_finance_and_geography(
+        monkeypatch: pytest.MonkeyPatch, compatible_venue: bool) -> None:
+    """Vérifie de bout en bout la vraie demande étudiante : météo, élargissement géographique et coûts."""
     get = simulate_weather_http(monkeypatch)
     stages = []
     if not compatible_venue:
@@ -311,7 +354,9 @@ def test_real_student_request_integration_with_structural_fix_weather_finance_an
         catalogs["venue"] = [row for row in catalogs["venue"] if row["id"] != "salle_109"]
         monkeypatch.setattr(event_state, "load_catalogs", lambda: catalogs)
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Joue le Supervisor et les spécialistes tour par tour selon l'agent appelé."""
         stages.append(agent)
         if agent == "planning agent":
             if len(messages) == 2:
@@ -361,8 +406,12 @@ def test_real_student_request_integration_with_structural_fix_weather_finance_an
         assert "Somme connue à mobiliser" in output and ": 0,00 EUR" not in output
 
 
-def test_final_financial_response_cannot_replace_python_amounts_with_llm_claims(monkeypatch):
-    def fake(messages, tools=None, agent=None):
+def test_final_financial_response_cannot_replace_python_amounts_with_llm_claims(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que la réponse finale garde les montants calculés par Python et non ceux affirmés par le LLM."""
+
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue une salle puis affirme faussement que tout est gratuit."""
         if agent == "decision making agent":
             return select_first(messages)
         if tools is None:
@@ -379,10 +428,14 @@ def test_final_financial_response_cannot_replace_python_amounts_with_llm_claims(
     assert "2 425,00 EUR" in response
 
 
-def test_natural_supervisor_finish_returns_and_traces_only_the_verified_summary(monkeypatch):
+def test_natural_supervisor_finish_returns_and_traces_only_the_verified_summary(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une fin naturelle du Supervisor renvoie et trace uniquement le résumé vérifié."""
     turns = []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue une salle puis conclut par un texte inventé."""
         if agent == "decision making agent":
             return select_first(messages)
         turns.append(1)
@@ -402,7 +455,8 @@ def test_natural_supervisor_finish_returns_and_traces_only_the_verified_summary(
     assert final_traces == [response]
 
 
-def test_dictionary_preferences_are_losslessly_normalized_for_all_specialists(monkeypatch):
+def test_dictionary_preferences_are_losslessly_normalized_for_all_specialists(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que des préférences en dictionnaire sont converties sans perte en texte pour tous les spécialistes."""
     preferences = {"ambiance": "étudiante", "musique": {"style": "électro", "volume": "modéré"},
                    "options": ["buffet", "extérieur"], "inconnue": None}
     run = EventRun("Soirée à Namur")
@@ -419,7 +473,8 @@ def test_dictionary_preferences_are_losslessly_normalized_for_all_specialists(mo
         assert "event_type" not in run.context(category)["filters"]  # préférence ≠ exigence
 
 
-def test_corrected_preferences_retry_after_first_failure_without_losing_scope(monkeypatch):
+def test_corrected_preferences_retry_after_first_failure_without_losing_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que des préférences corrigées permettent un nouvel essai sans perdre les tâches prévues."""
     run = EventRun("Date et prestataire")
     _, _, planning, _ = create_all_agents()
     bad = {"preferences": ["électro"]}
@@ -435,7 +490,8 @@ def test_corrected_preferences_retry_after_first_failure_without_losing_scope(mo
     assert run.event_data["results"]["planning"] == PLANNING and run.counters["llm_calls"] == 1
 
 
-def test_temporary_error_retries_once_without_inventing_new_preferences(monkeypatch):
+def test_temporary_error_retries_once_without_inventing_new_preferences(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une erreur temporaire n'est réessayée qu'une fois, même avec de nouvelles préférences."""
     run = EventRun("Proposer une date")
     _, _, planning, _ = create_all_agents()
     chat = Mock(return_value=message("{}"))
@@ -449,7 +505,8 @@ def test_temporary_error_retries_once_without_inventing_new_preferences(monkeypa
     assert result["status"] == "reused" and chat.call_count == 4
 
 
-def test_missing_headcount_can_be_added_after_provisional_catering(monkeypatch):
+def test_missing_headcount_can_be_added_after_provisional_catering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'effectif manquant peut être ajouté après un traiteur provisoire sans perdre le budget."""
     run = prepared({"city": "Namur", "catering_filters": {"max_budget": 5000}}, ["catering"])
     _, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
@@ -462,7 +519,8 @@ def test_missing_headcount_can_be_added_after_provisional_catering(monkeypatch):
     assert run.context("catering")["filters"]["guests"] == 40
 
 
-def test_a_provider_refusal_remains_permanent_even_with_changed_preferences(monkeypatch):
+def test_a_provider_refusal_remains_permanent_even_with_changed_preferences(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un refus du fournisseur LLM reste définitif même si les préférences changent."""
     run = EventRun("Date")
     _, _, planning, _ = create_all_agents()
     chat = Mock(side_effect=llm.ErreurLLM("content_filter"))
@@ -473,7 +531,8 @@ def test_a_provider_refusal_remains_permanent_even_with_changed_preferences(monk
     assert chat.call_count == 1
 
 
-def test_namur_offers_multiple_student_party_venues():
+def test_namur_offers_multiple_student_party_venues() -> None:
+    """Vérifie que Namur propose plusieurs salles pour soirée étudiante, avec une liste tronquée à cinq."""
     all_namur = search_candidates("venue", {"city": "Namur", "limit": 10})
     limited = search_candidates("venue", {"city": "Namur"})
     assert all_namur["total"] == 7 and limited["shown"] == 5 and limited["truncated"]
@@ -484,7 +543,9 @@ def test_namur_offers_multiple_student_party_venues():
     assert filtered["filters"]["event_type"] == "soiree_etudiante"
 
 
-def test_student_party_requirement_reaches_search_even_if_supervisor_only_passes_city(monkeypatch):
+def test_student_party_requirement_reaches_search_even_if_supervisor_only_passes_city(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que le type soirée étudiante de la demande atteint la recherche même si seule la ville est transmise."""
     run = EventRun("Organise une soirée étudiante uniquement à Namur.")
     _, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
@@ -496,7 +557,8 @@ def test_student_party_requirement_reaches_search_even_if_supervisor_only_passes
         run.remember({"event_type": "mariage"})
 
 
-def test_equivalent_student_type_spellings_do_not_create_false_conflicts():
+def test_equivalent_student_type_spellings_do_not_create_false_conflicts() -> None:
+    """Vérifie que des graphies équivalentes de soirée étudiante ne créent pas de faux conflit."""
     run = EventRun("Organise une soirée étudiante à Namur")
     for _ in range(2):
         run.remember({"event_type": "Soirée étudiante", "venue_filters": {"event_type": "soirée étudiante"}})
@@ -505,11 +567,13 @@ def test_equivalent_student_type_spellings_do_not_create_false_conflicts():
 
 
 @pytest.mark.parametrize("user_request", ["Organise une soirée à Namur", "Ce n'est pas une soirée étudiante"])
-def test_student_category_is_not_invented_for_generic_or_negated_request(user_request):
+def test_student_category_is_not_invented_for_generic_or_negated_request(user_request: str) -> None:
+    """Vérifie que le type soirée étudiante n'est pas inventé pour une demande générique ou négative."""
     assert "event_type" not in EventRun(user_request).event_data["requirements"]
 
 
-def test_mandatory_constraints_are_all_applied_before_result_limit():
+def test_mandatory_constraints_are_all_applied_before_result_limit() -> None:
+    """Vérifie que toutes les contraintes obligatoires sont appliquées avant la limite de résultats."""
     catalogs = load_catalogs()
     base = copy.deepcopy(catalogs["venue"][0])
     base["lieux"]["commune"] = "Namur"
@@ -536,12 +600,14 @@ def test_mandatory_constraints_are_all_applied_before_result_limit():
     assert result["candidates"][0]["id"] == "test_6"
 
 
-def test_refined_search_cannot_select_a_stale_forbidden_candidate(monkeypatch):
+def test_refined_search_cannot_select_a_stale_forbidden_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'après une recherche affinée, un candidat de l'ancienne liste devenu interdit est refusé."""
     run = prepared({"city": "Namur"})
     _, _, _, decision = create_all_agents()
     calls = []
 
-    def fake(messages, **kwargs):
+    def fake(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Affine la recherche puis choisit une salle qui n'est plus autorisée."""
         calls.append(1)
         if len(calls) == 1:
             return message(None, call("get_venues", guests=400))
@@ -553,10 +619,13 @@ def test_refined_search_cannot_select_a_stale_forbidden_candidate(monkeypatch):
     assert run.event_data["results"]["venue"] is None and len(calls) == 3
 
 
-def test_repaired_first_task_is_not_stopped_before_supervisor_can_correct_it(monkeypatch):
+def test_repaired_first_task_is_not_stopped_before_supervisor_can_correct_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une première délégation invalide peut être corrigée par le Supervisor avant l'arrêt."""
     turns = []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue d'abord des préférences invalides, puis des préférences corrigées."""
         if agent == "planning agent":
             return message(encode(PLANNING))
         if tools is None:
@@ -572,10 +641,13 @@ def test_repaired_first_task_is_not_stopped_before_supervisor_can_correct_it(mon
     assert supervisor.event_data["results"]["planning"] == PLANNING
 
 
-def test_independent_services_continue_when_strict_venue_search_fails(monkeypatch):
+def test_independent_services_continue_when_strict_venue_search_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que traiteur et prestataire sont choisis même si le planning et la salle stricte échouent."""
     turns, observed = [], []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Fait échouer le planning et enchaîne les délégations salle, traiteur et prestataire."""
         if agent == "planning agent":
             payload = json.loads(messages[1]["content"])
             assert isinstance(payload["requirements"]["preferences"], str)
@@ -608,11 +680,14 @@ def test_independent_services_continue_when_strict_venue_search_fails(monkeypatc
     assert all(text in response for text in ("Non résolu — planning", "Non résolu — salle", "soirée étudiante"))
 
 
-def test_a_direct_planning_without_requirements_or_task_list(monkeypatch):
+def test_a_direct_planning_without_requirements_or_task_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un planning délégué sans exigences ni liste de tâches aboutit avec la ville déduite."""
     request = "Propose une date pour une soirée à Namur."
     rounds = []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue directement le planning puis conclut par une date proposée."""
         if agent == "planning agent":
             payload = json.loads(messages[1]["content"])
             assert "request" not in payload and payload["requirements"] == {"city": "Namur"}
@@ -632,10 +707,13 @@ def test_a_direct_planning_without_requirements_or_task_list(monkeypatch):
     assert supervisor.counters["llm_calls"] == 3
 
 
-def test_b_direct_venue_specialist_searches_namur_without_configuration(monkeypatch):
+def test_b_direct_venue_specialist_searches_namur_without_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une délégation directe de salle cherche à Namur sans configuration préalable."""
     rounds = []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Vérifie la recherche du spécialiste salle et joue le Supervisor."""
         if agent == "decision making agent":
             assert [schema["function"]["name"] for schema in tools] == ["get_venues"]
             if len(messages) == 2:
@@ -658,10 +736,13 @@ def test_b_direct_venue_specialist_searches_namur_without_configuration(monkeypa
     assert supervisor.counters["llm_calls"] == 3
 
 
-def test_c_multiple_delegations_without_a_declared_plan(monkeypatch):
+def test_c_multiple_delegations_without_a_declared_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que plusieurs délégations sans plan déclaré donnent une salle et un traiteur compatibles."""
     rounds = []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue la salle, puis le traiteur, puis conclut."""
         if agent == "decision making agent":
             return select_first(messages)
         rounds.append(1)
@@ -686,10 +767,13 @@ def test_c_multiple_delegations_without_a_declared_plan(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["content_filter", "json"])
-def test_e_planning_failure_keeps_all_three_catalogue_decisions(monkeypatch, failure):
+def test_e_planning_failure_keeps_all_three_catalogue_decisions(monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    """Vérifie qu'un échec du planning n'empêche pas les trois choix de catalogue (salle, traiteur, prestataire)."""
     rounds, planning_calls = [], []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Fait échouer le planning et délègue les trois choix de catalogue."""
         if agent == "planning agent":
             planning_calls.append(1)
             if failure == "content_filter":
@@ -720,14 +804,16 @@ def test_e_planning_failure_keeps_all_three_catalogue_decisions(monkeypatch, fai
     assert all(label in output for label in ("Salle :", "Traiteur :", "Prestataire :", "Non résolu", "Disponibilités non vérifiées"))
 
 
-def test_direct_delegation_schema_has_only_essential_required_arguments():
+def test_direct_delegation_schema_has_only_essential_required_arguments() -> None:
+    """Vérifie que les schémas de délégation n'exigent que l'instruction (et la catégorie pour la décision)."""
     for schema in create_orchestrator().schemas:
         function = schema["function"]
         assert function["parameters"]["required"] == (["instruction", "category"]
             if function["name"] == "decision_making_agent" else ["instruction"])
 
 
-def test_unlimited_budget_skips_specialist_without_llm(monkeypatch):
+def test_unlimited_budget_skips_specialist_without_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un budget illimité fait sauter l'agent budgétaire sans appel LLM."""
     run = EventRun("Sans limite de budget")
     budget, _, _, _ = create_all_agents()
     assert run.delegate(budget, "Budget", "budget")["status"] == "skipped"
@@ -735,7 +821,9 @@ def test_unlimited_budget_skips_specialist_without_llm(monkeypatch):
     assert run.event_data["results"]["budget"] is None and not run.successful()
 
 
-def test_late_planning_reopens_incompatible_venue_without_repairing_valid_schedule(monkeypatch):
+def test_late_planning_reopens_incompatible_venue_without_repairing_valid_schedule(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un planning tardif rouvre une salle incompatible sans réparer un horaire valide."""
     run = prepared({"venue_filters": {"ids": ["salle_001"]}}, ["venue", "planning"])
     _, _, planning, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
@@ -751,7 +839,8 @@ def test_late_planning_reopens_incompatible_venue_without_repairing_valid_schedu
     assert run.event_data["tasks"]["venue"]["status"] == "pending"
 
 
-def test_provider_can_precede_venue_and_honors_user_supplier_id(monkeypatch):
+def test_provider_can_precede_venue_and_honors_user_supplier_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que le prestataire peut être choisi avant la salle en respectant l'identifiant demandé."""
     run = prepared({"provider_filters": {"ids": ["005"]}}, ["provider", "venue"])
     _, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
@@ -761,7 +850,8 @@ def test_provider_can_precede_venue_and_honors_user_supplier_id(monkeypatch):
     assert run.event_data["results"]["providers"][0]["id"] == "005"
 
 
-def test_late_budget_cannot_validate_a_previously_overpriced_selection(monkeypatch):
+def test_late_budget_cannot_validate_a_previously_overpriced_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un budget ajouté tardivement annule une salle déjà choisie devenue trop chère."""
     run = prepared({"venue_filters": {"ids": ["salle_001"]}}, ["venue"])
     _, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", select_first)
@@ -773,7 +863,8 @@ def test_late_budget_cannot_validate_a_previously_overpriced_selection(monkeypat
     assert run.event_data["results"]["budget"] is None
 
 
-def test_exact_date_is_kept_without_catering_lead_time():
+def test_exact_date_is_kept_without_catering_lead_time() -> None:
+    """Vérifie qu'une date exacte proche est gardée sans imposer de délai de commande au traiteur."""
     run = prepared({"date": "2026-11-25", "catering_filters": {"ids": ["traiteur_001"]}}, ["catering"])
     context = run.context("catering")
     result = search_candidates("catering", context["filters"], catalogs=run.catalogs, context=context)
@@ -786,7 +877,8 @@ def test_exact_date_is_kept_without_catering_lead_time():
     ("venue_filters", []), ("venue_filters", {"guests": "cent"}),
     ("venue_filters", {"unknown": None}), ("unknown", None),
 ])
-def test_invalid_requirements_are_local_to_the_task(monkeypatch, field, value):
+def test_invalid_requirements_are_local_to_the_task(monkeypatch: pytest.MonkeyPatch, field: str, value: Any) -> None:
+    """Vérifie qu'une exigence invalide n'échoue que pour sa tâche sans polluer les exigences communes."""
     run = EventRun("Demande de test")
     _, _, planning, decision = create_all_agents()
     result = run.delegate(decision, "Salle", "venue", requirements={field: value})
@@ -797,7 +889,8 @@ def test_invalid_requirements_are_local_to_the_task(monkeypatch, field, value):
     assert not run.successful() and run.event_data["results"]["planning"] == PLANNING
 
 
-def test_missing_catering_headcount_does_not_block_venue(monkeypatch):
+def test_missing_catering_headcount_does_not_block_venue(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un effectif traiteur manquant ne bloque pas la salle mais laisse le coût non certifié."""
     run = prepared({"city": "Namur", "budget_total": 10000}, ["venue", "catering"])
     budget, _, _, decision = create_all_agents()
     monkeypatch.setattr(agent_module, "chat", Mock(return_value=message('{"venue":0.5,"catering":0.5,"provider":0}')))
@@ -810,7 +903,8 @@ def test_missing_catering_headcount_does_not_block_venue(monkeypatch):
     assert run.costs()["missing"]  # Succès de sélection provisoire, coût total non certifié.
 
 
-def test_provider_refusal_is_not_repaired_as_json(monkeypatch):
+def test_provider_refusal_is_not_repaired_as_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un refus explicite du fournisseur LLM n'est pas traité comme un JSON à réparer."""
     client = Mock()
     client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(
         finish_reason="stop", message=SimpleNamespace(content=None, refusal="Refus explicite", tool_calls=None))])
@@ -824,10 +918,13 @@ def test_provider_refusal_is_not_repaired_as_json(monkeypatch):
     assert client.chat.completions.create.call_count == 1
 
 
-def test_reference_namur_end_to_end_and_fresh_second_run(monkeypatch):
+def test_reference_namur_end_to_end_and_fresh_second_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie le scénario de référence à Namur de bout en bout, puis une seconde exécution repartant de zéro."""
     phases, requests = [], []
 
-    def fake_chat(messages, tools=None, agent=None):
+    def fake_chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+                  agent: str | None = None) -> SimpleNamespace:
+        """Enregistre chaque requête et joue les trois phases du Supervisor puis la synthèse."""
         requests.append((agent, copy.deepcopy(messages), tools))
         if agent == "planning agent":
             return message(encode(PLANNING))
@@ -867,7 +964,8 @@ def test_reference_namur_end_to_end_and_fresh_second_run(monkeypatch):
     assert all(agent not in ("budgetary agent", "writer agent") for agent, _, _ in requests)
 
 
-def test_limited_budget_allocation_and_selected_offer(monkeypatch):
+def test_limited_budget_allocation_and_selected_offer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie la répartition d'un budget limité et que chaque offre choisie respecte son plafond."""
     run = prepared({"budget_total": 5000, "guests": 40, "city": "Namur",
                       "venue_filters": {"rental_period": "soiree"}}, ["venue", "catering", "provider"])
     budget, _, _, decision = create_all_agents()
@@ -893,13 +991,15 @@ def test_limited_budget_allocation_and_selected_offer(monkeypatch):
     {"venue": float("nan"), "catering": 0, "provider": 0},
     {"venue": -0.1, "catering": .8, "provider": .3},
 ])
-def test_invalid_budget_contract(budget):
+def test_invalid_budget_contract(budget: dict[str, Any]) -> None:
+    """Vérifie qu'une répartition budgétaire mal formée ou incohérente est rejetée."""
     run = prepared({}, ["venue", "catering", "provider"])
     with pytest.raises(ValueError):
         run.validate_budget(encode(budget))
 
 
-def test_budget_absent_categories_and_no_invented_ceiling():
+def test_budget_absent_categories_and_no_invented_ceiling() -> None:
+    """Vérifie que seules les catégories demandées reçoivent du budget et qu'aucun plafond n'est inventé."""
     run = prepared({"budget_total": None}, ["venue"])
     run.validate_budget('{"venue":1,"catering":0,"provider":0}')
     with pytest.raises(ValueError):
@@ -908,7 +1008,9 @@ def test_budget_absent_categories_and_no_invented_ceiling():
 
 
 @pytest.mark.parametrize("venue_id", ["salle_109", "salle_001"])
-def test_user_supplier_ids_survive_delegation_without_venue_exclusivity(monkeypatch, venue_id):
+def test_user_supplier_ids_survive_delegation_without_venue_exclusivity(
+        monkeypatch: pytest.MonkeyPatch, venue_id: str) -> None:
+    """Vérifie que le prestataire demandé par l'utilisateur est conservé quelle que soit la salle."""
     run = prepared({"planning": PLANNING, "venue_filters": {"ids": [venue_id]},
                     "provider_filters": {"ids": ["030"]}}, ["venue", "provider"])
     _, _, _, decision = create_all_agents()
@@ -918,7 +1020,8 @@ def test_user_supplier_ids_survive_delegation_without_venue_exclusivity(monkeypa
     assert run.selected_row("provider")["id"] == "030"
 
 
-def test_simultaneous_constraints_and_no_relaxation(monkeypatch):
+def test_simultaneous_constraints_and_no_relaxation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que la salle choisie respecte toutes les contraintes à la fois et qu'elles restent figées."""
     run = prepared({"city": "Namur", "guests": 100, "planning": PLANNING,
                       "venue_filters": {"equipment": ["bar"], "space_type": "interieur",
                                         "max_budget": 5000, "rental_period": "soiree"}}, ["venue"])
@@ -935,7 +1038,8 @@ def test_simultaneous_constraints_and_no_relaxation(monkeypatch):
         run.remember({"city": "Liège"}, ["venue"])
 
 
-def test_no_match_is_terminal_and_never_exposes_fallback(monkeypatch):
+def test_no_match_is_terminal_and_never_exposes_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une absence de résultat est définitive et n'expose aucune solution de repli."""
     run = prepared({"city": "Ville impossible", "location_scope": "city"})
     _, _, _, decision = create_all_agents()
     chat = Mock()
@@ -955,7 +1059,8 @@ def test_no_match_is_terminal_and_never_exposes_fallback(monkeypatch):
     ("catering", {"max_budget": 2000, "guests": 10000}),
     ("venue", {"guests": "beaucoup"}),
 ])
-def test_compact_search_diagnostics(category, filters):
+def test_compact_search_diagnostics(category: str, filters: dict[str, Any]) -> None:
+    """Vérifie qu'une recherche sans résultat ou aux filtres invalides renvoie un diagnostic compact."""
     result = search_candidates(category, filters)
     assert result["status"] in ("no_match", "invalid_filters")
     assert not result["candidates"] and len(encode(result)) < 300
@@ -965,7 +1070,8 @@ def test_compact_search_diagnostics(category, filters):
     ("catering", {"ids": ["traiteur_001"], "guests": 100, "max_price_per_person": 40}, "formules"),
     ("provider", {"ids": ["005"], "max_budget": 1000}, "kits"),
 ])
-def test_only_compatible_offers_are_projected(category, filters, field):
+def test_only_compatible_offers_are_projected(category: str, filters: dict[str, Any], field: str) -> None:
+    """Vérifie que seules les formules ou kits compatibles avec les filtres sont présentés."""
     result = search_candidates(category, filters)
     assert result["status"] == "matched"
     assert len(result["candidates"][0][field]) < len(load_catalogs()[category][int(filters["ids"][0].split('_')[-1]) - 1][field])
@@ -978,7 +1084,8 @@ def test_only_compatible_offers_are_projected(category, filters, field):
                 assert offer["prix_ttc"] <= 5000
 
 
-def test_invalid_json_repaired_once_in_same_conversation(monkeypatch):
+def test_invalid_json_repaired_once_in_same_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un JSON invalide est réparé une fois dans la même conversation."""
     run = prepared({}, ["planning"])
     _, _, planning, _ = create_all_agents()
     chat = Mock(side_effect=[message("pas du JSON"), message(encode(PLANNING))])
@@ -988,7 +1095,8 @@ def test_invalid_json_repaired_once_in_same_conversation(monkeypatch):
     assert "Sortie invalide" in chat.call_args.args[0][-1]["content"]
 
 
-def test_invalid_output_failure_cached_without_third_attempt(monkeypatch):
+def test_invalid_output_failure_cached_without_third_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'après deux sorties invalides l'échec est réutilisé sans troisième tentative."""
     run = prepared({}, ["planning"])
     _, _, planning, _ = create_all_agents()
     chat = Mock(return_value=message("{}"))
@@ -1001,7 +1109,9 @@ def test_invalid_output_failure_cached_without_third_attempt(monkeypatch):
 
 @pytest.mark.parametrize("selected", [{"id": 5, "kit_id": 1}, {"id": "005", "kit_id": True},
                                       {"id": "005", "kit_id": "1"}, {"id": "001", "kit_id": 1}])
-def test_selection_ids_exact_types_and_candidate_membership(monkeypatch, selected):
+def test_selection_ids_exact_types_and_candidate_membership(
+        monkeypatch: pytest.MonkeyPatch, selected: dict[str, Any]) -> None:
+    """Vérifie qu'une sélection aux identifiants mal typés ou hors candidats est refusée."""
     run = prepared({"provider_filters": {"ids": ["005"]}}, ["provider"])
     _, _, _, decision = create_all_agents()
     chat = Mock(return_value=message(encode(selected)))
@@ -1010,7 +1120,8 @@ def test_selection_ids_exact_types_and_candidate_membership(monkeypatch, selecte
     assert run.event_data["results"]["providers"] == [] and chat.call_count == 2
 
 
-def test_duplicate_delegation_reuses_result_despite_paraphrase(monkeypatch):
+def test_duplicate_delegation_reuses_result_despite_paraphrase(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une délégation répétée avec d'autres mots réutilise le résultat existant."""
     run = prepared({"city": "Namur"})
     _, _, _, decision = create_all_agents()
     chat = Mock(side_effect=select_first)
@@ -1020,10 +1131,13 @@ def test_duplicate_delegation_reuses_result_despite_paraphrase(monkeypatch):
     assert chat.call_count == 1 and run.counters["delegations"] == 1
 
 
-def test_last_iteration_tools_are_available_for_final_response(monkeypatch):
+def test_last_iteration_tools_are_available_for_final_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que les observations d'outils de la dernière itération servent à la réponse finale."""
     observed = []
 
-    def fake(messages, tools=None, **kwargs):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             **kwargs: Any) -> SimpleNamespace:
+        """Appelle l'outil tant qu'il est proposé, puis répond en mémorisant les messages."""
         if tools:
             return message(None, call("compute"))
         observed.extend(copy.deepcopy(messages))
@@ -1035,7 +1149,8 @@ def test_last_iteration_tools_are_available_for_final_response(monkeypatch):
     assert any(item["role"] == "tool" and "42" in item["content"] for item in observed)
 
 
-def test_global_limit_returns_last_tool_observations(monkeypatch):
+def test_global_limit_returns_last_tool_observations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'à la limite globale d'appels LLM l'agent renvoie un résultat partiel avec ses observations."""
     counters = {"llm_calls": 0, "max_llm_calls": 1}
     monkeypatch.setattr(agent_module, "chat", Mock(return_value=message(None, call("compute"))))
     agent = Agent("test", "test", [(lambda: {"value": 42}, llm.tool_schema("compute", "Calcul", {}))], max_iterations=1)
@@ -1044,8 +1159,12 @@ def test_global_limit_returns_last_tool_observations(monkeypatch):
     assert counters["llm_calls"] == 1
 
 
-def test_global_budget_shared_by_supervisor_and_nested_agents(monkeypatch):
-    def fake(messages, tools=None, agent=None):
+def test_global_budget_shared_by_supervisor_and_nested_agents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que la limite globale d'appels LLM est partagée entre le Supervisor et les agents délégués."""
+
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue planning et salle, et renvoie un planning pour les spécialistes."""
         if agent == "Supervisor":
             return message(None, call("planning_agent", demande="Date", tasks=["planning", "venue"]),
                            call("decision_making_agent", category="venue", demande="Salle"))
@@ -1061,7 +1180,8 @@ def test_global_budget_shared_by_supervisor_and_nested_agents(monkeypatch):
     assert supervisor.counters["llm_calls"] == 2
 
 
-def test_delegation_limit_preserves_previous_success(monkeypatch):
+def test_delegation_limit_preserves_previous_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que la limite de délégations conserve les succès déjà obtenus."""
     run = EventRun("test", max_delegations=1)
     run.remember({}, ["planning", "venue"])
     _, _, planning, decision = create_all_agents()
@@ -1072,7 +1192,8 @@ def test_delegation_limit_preserves_previous_success(monkeypatch):
     assert "19/12/2026 à 20:00" in run.summary("Limite") and run.counters["delegations"] == 1
 
 
-def test_email_refused_never_finalized_or_reapproved(monkeypatch):
+def test_email_refused_never_finalized_or_reapproved(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un email refusé n'est jamais finalisé ni soumis de nouveau à l'approbation."""
     run = prepared({"document_kind": "email"}, ["documents"])
     _, writer, _, _ = create_all_agents()
     approval = Mock(side_effect=[{"approved": True}, {"approved": False}])
@@ -1088,7 +1209,8 @@ def test_email_refused_never_finalized_or_reapproved(monkeypatch):
     assert not run.successful()
 
 
-def test_email_preserves_approved_text_without_llm_rewrite(monkeypatch):
+def test_email_preserves_approved_text_without_llm_rewrite(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que le texte approuvé de l'email est conservé sans réécriture par le LLM."""
     run = prepared({"document_kind": "email"}, ["documents"])
     _, writer, _, _ = create_all_agents()
     monkeypatch.setattr(tools, "ask_user", Mock(return_value={"approved": True}))
@@ -1100,7 +1222,9 @@ def test_email_preserves_approved_text_without_llm_rewrite(monkeypatch):
 
 
 @pytest.mark.parametrize("approved", [True, False])
-def test_real_writer_incident_preserves_original_and_never_consumes_rewrite(monkeypatch, approved):
+def test_real_writer_incident_preserves_original_and_never_consumes_rewrite(
+        monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
+    """Vérifie, sur l'incident réel rejoué, que le brouillon soumis est gardé et la réécriture jamais consommée."""
     replay = json.loads((Path(__file__).parent / "fixtures" / "writer_52c0c76e.json").read_text(encoding="utf-8"))
     original, rewrite = replay["responses"]
     draft = json.loads(original["tool_calls"][0]["function"]["arguments"])["message"]
@@ -1127,7 +1251,9 @@ def test_real_writer_incident_preserves_original_and_never_consumes_rewrite(monk
 
 @pytest.mark.parametrize("approved", [True, False])
 @pytest.mark.parametrize("document_kind", ["email", "synthesis"])
-def test_draft_whitespace_punctuation_and_duplicate_tool_calls_are_preserved(monkeypatch, approved, document_kind):
+def test_draft_whitespace_punctuation_and_duplicate_tool_calls_are_preserved(
+        monkeypatch: pytest.MonkeyPatch, approved: bool, document_kind: str) -> None:
+    """Vérifie que le brouillon est conservé à l'identique et que seul le premier appel d'approbation compte."""
     run = prepared({"document_kind": document_kind}, ["documents"])
     _, writer, _, _ = create_all_agents()
     draft = " \t\r\nObjet : Devis – « salle » !\r\n\r\n  1 300 € / 1\u202f300\u00a0€…  \n\t"
@@ -1144,7 +1270,8 @@ def test_draft_whitespace_punctuation_and_duplicate_tool_calls_are_preserved(mon
     assert writer.last_status == "success"  # terminaison technique, accord stocké séparément
 
 
-def test_plan_approval_does_not_replace_draft_approval(monkeypatch):
+def test_plan_approval_does_not_replace_draft_approval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'approbation du plan ne remplace pas celle du brouillon d'email."""
     run = prepared({"document_kind": "email"}, ["documents"])
     _, writer, _, _ = create_all_agents()
     approval = Mock(return_value={"approved": True})
@@ -1157,7 +1284,8 @@ def test_plan_approval_does_not_replace_draft_approval(monkeypatch):
 
 
 @pytest.mark.parametrize("pending", ["planning", "budget", "catering", "provider"])
-def test_partial_plan_still_requires_human_approval_before_writer(monkeypatch, pending):
+def test_partial_plan_still_requires_human_approval_before_writer(monkeypatch: pytest.MonkeyPatch, pending: str) -> None:
+    """Vérifie qu'un plan partiel exige quand même l'approbation humaine avant toute rédaction."""
     run = prepared({"document_kind": "email", **({"budget_total": 5000} if pending == "budget" else {})}, [pending, "documents"])
     _, writer, _, _ = create_all_agents()
     approval = Mock(return_value={"approved": False})
@@ -1169,12 +1297,16 @@ def test_partial_plan_still_requires_human_approval_before_writer(monkeypatch, p
 
 
 @pytest.mark.parametrize("declare_scope", [True, False])
-def test_plan_refusal_stops_supervisor_without_writer_or_further_llm(monkeypatch, declare_scope):
+def test_plan_refusal_stops_supervisor_without_writer_or_further_llm(
+        monkeypatch: pytest.MonkeyPatch, declare_scope: bool) -> None:
+    """Vérifie qu'un refus du plan arrête le Supervisor sans rédacteur ni nouvel appel LLM."""
     stages = []
     approval = Mock(return_value={"approved": False})
     monkeypatch.setattr(tools, "ask_user", approval)
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue une salle, puis tente des délégations au rédacteur après le refus du plan."""
         assert approval.call_count == 0, "Aucun appel LLM après le refus du plan"
         stages.append(agent)
         if agent == "decision making agent":
@@ -1205,7 +1337,9 @@ def test_plan_refusal_stops_supervisor_without_writer_or_further_llm(monkeypatch
     assert "Plan global refusé" in output and "Aucun email généré ni envoyé" in output
 
 
-def test_plan_refusal_is_terminal_even_if_delegated_again_with_new_requirements(monkeypatch):
+def test_plan_refusal_is_terminal_even_if_delegated_again_with_new_requirements(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un refus du plan reste définitif même si l'on délègue de nouveau avec d'autres exigences."""
     run = prepared({"document_kind": "email"}, ["documents"])
     _, writer, _, _ = create_all_agents()
     approval = Mock(return_value={"approved": False})
@@ -1218,7 +1352,8 @@ def test_plan_refusal_is_terminal_even_if_delegated_again_with_new_requirements(
     agent_module.chat.assert_not_called()
 
 
-def test_plan_approval_is_not_reused_for_a_changed_plan(monkeypatch):
+def test_plan_approval_is_not_reused_for_a_changed_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'approbation du plan est réutilisée à l'identique mais redemandée si le plan change."""
     run = prepared({"document_kind": "email"}, ["documents"])
     approval = Mock(side_effect=[{"approved": True}, {"approved": False}])
     monkeypatch.setattr(tools, "ask_user", approval)
@@ -1232,7 +1367,8 @@ def test_plan_approval_is_not_reused_for_a_changed_plan(monkeypatch):
     agent_module.chat.assert_not_called()
 
 
-def test_planning_fixed_by_user_skips_specialist(monkeypatch):
+def test_planning_fixed_by_user_skips_specialist(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un planning fixé par l'utilisateur est réutilisé sans appeler le spécialiste."""
     run = prepared({"planning": PLANNING}, ["planning", "venue"])
     _, _, planning, _ = create_all_agents()
     assert run.delegate(planning, "Recalculer", "planning")["status"] == "reused"
@@ -1244,16 +1380,19 @@ def test_planning_fixed_by_user_skips_specialist(monkeypatch):
     {"start": "2026-12-19T20:00", "end": "2026-12-19T02:00"},
     {"start": "2020-12-19T20:00", "end": "2020-12-20T02:00"},
 ])
-def test_incoherent_planning_rejected(planning):
+def test_incoherent_planning_rejected(planning: dict[str, str]) -> None:
+    """Vérifie qu'un planning sans heure, inversé ou passé est rejeté."""
     with pytest.raises(ValueError):
         prepared({}, ["planning"]).validate_planning(encode(planning))
 
 
-def test_multiday_schedule_does_not_introduce_arbitrary_duration_limit():
+def test_multiday_schedule_does_not_introduce_arbitrary_duration_limit() -> None:
+    """Vérifie qu'un horaire sur plusieurs jours est accepté sans limite de durée arbitraire."""
     prepared({}, ["planning"]).validate_planning(encode({"start": "2026-12-19T20:00", "end": "2026-12-22T02:00"}))
 
 
-def test_music_deadline_after_midnight_and_explicit_music_end():
+def test_music_deadline_after_midnight_and_explicit_music_end() -> None:
+    """Vérifie l'heure limite de musique après minuit et la prise en compte d'une fin de musique explicite."""
     context = {"planning": {"start": "2026-12-19T20:00", "end": "2026-12-20T03:00"}}
     result = search_candidates("venue", {"ids": ["salle_001"]}, context=context)
     assert result["status"] == "no_match"  # salle_001 : musique jusqu'à 02h00
@@ -1261,7 +1400,8 @@ def test_music_deadline_after_midnight_and_explicit_music_end():
     assert search_candidates("venue", {"ids": ["salle_001"]}, context=context)["status"] == "matched"
 
 
-def test_catering_has_no_kitchen_or_lead_time_requirement():
+def test_catering_has_no_kitchen_or_lead_time_requirement() -> None:
+    """Vérifie que le traiteur n'exige ni cuisine dans la salle ni délai de commande."""
     catalogs = load_catalogs()
     venue = copy.deepcopy(catalogs["venue"][0])
     context = {"venue": venue, "planning": PLANNING, "today": "2026-11-24"}
@@ -1270,11 +1410,14 @@ def test_catering_has_no_kitchen_or_lead_time_requirement():
     assert search_candidates("catering", {"ids": ["traiteur_001"]}, catalogs=catalogs, context=context)["status"] == "matched"
 
 
-def test_duplicate_search_observation_not_reinjected(monkeypatch):
+def test_duplicate_search_observation_not_reinjected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une recherche identique n'est pas relancée et que son observation n'est pas réinjectée."""
     search = Mock(return_value={"data": "x" * 5000})
     chats = []
 
-    def fake(messages, tools=None, **kwargs):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             **kwargs: Any) -> SimpleNamespace:
+        """Répète deux fois la même recherche puis termine."""
         chats.append(copy.deepcopy(messages))
         if len(chats) < 3:
             return message(None, call("search", city="Namur"))
@@ -1288,7 +1431,8 @@ def test_duplicate_search_observation_not_reinjected(monkeypatch):
     assert any('"status": "reused"' in row.get("content", "") for row in chats[-1])
 
 
-def test_compact_browse_is_bounded_and_public_fallback_unchanged():
+def test_compact_browse_is_bounded_and_public_fallback_unchanged() -> None:
+    """Vérifie que la navigation compacte est bornée et que les outils publics restent inchangés."""
     for category, public in (("venue", tools.get_venues), ("catering", tools.get_caterers), ("provider", tools.get_providers)):
         function, schema = compact_tool(category)
         result = function()
@@ -1297,7 +1441,8 @@ def test_compact_browse_is_bounded_and_public_fallback_unchanged():
         assert "Aucun repli" in schema["function"]["description"]
 
 
-def test_tool_use_failed_has_no_identical_retry(monkeypatch):
+def test_tool_use_failed_has_no_identical_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une erreur 400 tool_use_failed n'est pas réessayée à l'identique."""
     # Construire l'erreur avec le transport effectivement utilisé par le SDK installé.
     import httpx2 as httpx
     error = llm.openai.BadRequestError("tool_use_failed", response=httpx.Response(400, request=httpx.Request("POST", "https://example.test")), body=None)
@@ -1309,7 +1454,8 @@ def test_tool_use_failed_has_no_identical_retry(monkeypatch):
     assert client.chat.completions.create.call_count == 1
 
 
-def test_rate_limit_retries_count_against_shared_limit(monkeypatch):
+def test_rate_limit_retries_count_against_shared_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que les nouvelles tentatives après une limite de débit comptent dans la limite partagée."""
     import httpx2 as httpx
     error = llm.openai.RateLimitError("429", response=httpx.Response(429, request=httpx.Request("POST", "https://example.test")), body=None)
     client = Mock()
@@ -1324,7 +1470,8 @@ def test_rate_limit_retries_count_against_shared_limit(monkeypatch):
     assert counters["llm_calls"] == 2
 
 
-def test_impossible_planning_leaves_other_tasks_available_without_retry(monkeypatch):
+def test_impossible_planning_leaves_other_tasks_available_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un planning impossible laisse les autres tâches en attente, sans nouvelle tentative."""
     run = prepared({}, ["planning", "venue", "catering", "provider"])
     _, _, planning, _ = create_all_agents()
     chat = Mock(return_value=message('{"error":"Dates imposées incompatibles avec la durée demandée."}'))
@@ -1336,7 +1483,8 @@ def test_impossible_planning_leaves_other_tasks_available_without_retry(monkeypa
     assert chat.call_count == 1
 
 
-def test_standalone_caterer_uses_event_area_instead_of_its_head_office(monkeypatch):
+def test_standalone_caterer_uses_event_area_instead_of_its_head_office(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un traiteur choisi seul est cherché dans la zone de l'événement et non selon son siège."""
     run = prepared({"city": "Namur"}, ["catering"])
     assert "province" not in run.context("catering")["filters"]
     _, _, _, decision = create_all_agents()
@@ -1345,7 +1493,8 @@ def test_standalone_caterer_uses_event_area_instead_of_its_head_office(monkeypat
     assert run.selected_row("catering")["lieux"]["commune"] == "Namur"
 
 
-def test_early_final_response_cannot_claim_success(monkeypatch):
+def test_early_final_response_cannot_claim_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une réponse finale prématurée ne peut pas annoncer un succès."""
     chat = Mock(return_value=message("Tout est organisé !"))
     monkeypatch.setattr(agent_module, "chat", chat)
     supervisor = create_orchestrator()
@@ -1353,13 +1502,16 @@ def test_early_final_response_cannot_claim_success(monkeypatch):
     assert supervisor.last_status == "partial" and chat.call_count == 2
 
 
-def test_a_new_run_does_not_reuse_previous_error_diagnostics(monkeypatch):
+def test_a_new_run_does_not_reuse_previous_error_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une nouvelle exécution ne reprend pas les diagnostics d'erreur de la précédente."""
     supervisor = create_orchestrator()
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=llm.ErreurLLM("Ancien diagnostic confidentiel")))
     assert "Ancien diagnostic" in supervisor.run("Première demande")
     turns = []
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Vérifie que la seconde demande repart de zéro et fait échouer le planning."""
         if agent == "planning agent":
             return message('{"error":"Nouvelle contrainte impossible"}')
         turns.append(1)
@@ -1374,8 +1526,12 @@ def test_a_new_run_does_not_reuse_previous_error_diagnostics(monkeypatch):
     assert supervisor.event_data["workflow"]["request"] == "Deuxième demande"
 
 
-def test_validated_planning_does_not_require_a_final_llm_synthesis(monkeypatch):
-    def fake(messages, tools=None, agent=None):
+def test_validated_planning_does_not_require_a_final_llm_synthesis(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un planning validé est restitué même si la synthèse finale du LLM échoue."""
+
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Délègue le planning, puis fait échouer la synthèse finale du Supervisor."""
         if tools is None and agent == "Supervisor":
             raise llm.ErreurLLM("Service indisponible")
         if agent == "planning agent":
@@ -1391,10 +1547,13 @@ def test_validated_planning_does_not_require_a_final_llm_synthesis(monkeypatch):
     assert chat.call_count == 2 and supervisor.last_status == "success"
 
 
-def test_identical_errors_stop_before_iteration_limit(monkeypatch):
+def test_identical_errors_stop_before_iteration_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que des erreurs identiques répétées arrêtent l'agent avant la limite d'itérations."""
     count = []
 
-    def fake(messages, tools=None, **kwargs):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             **kwargs: Any) -> SimpleNamespace:
+        """Appelle un outil inconnu tant que des outils sont proposés, puis répond."""
         count.append(tools)
         return message(None, call("unknown")) if tools else message("Résultat partiel : outil inconnu.")
 
@@ -1405,7 +1564,8 @@ def test_identical_errors_stop_before_iteration_limit(monkeypatch):
 
 
 @pytest.mark.parametrize("reason", ["length", "content_filter"])
-def test_truncated_provider_response_is_not_promoted(monkeypatch, reason):
+def test_truncated_provider_response_is_not_promoted(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    """Vérifie qu'une réponse tronquée ou filtrée du fournisseur lève une erreur au lieu d'être acceptée."""
     client = Mock()
     client.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(
         finish_reason=reason, message=message('{"id":"salle_001"}'))])
@@ -1415,11 +1575,13 @@ def test_truncated_provider_response_is_not_promoted(monkeypatch, reason):
         llm.chat([{"role": "user", "content": "test"}])
 
 
-def test_compatible_choice_not_replaced_by_python(monkeypatch):
+def test_compatible_choice_not_replaced_by_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un choix compatible du spécialiste n'est pas remplacé par Python."""
     run = prepared({"city": "Namur"}, ["venue"])
     selected = []
 
-    def choose_second(messages, **kwargs):
+    def choose_second(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Choisit le deuxième candidat proposé et mémorise son identifiant."""
         candidates = json.loads(messages[1]["content"])["search"]["candidates"]
         assert len(candidates) > 1
         selected.append(candidates[1]["id"])
@@ -1431,12 +1593,14 @@ def test_compatible_choice_not_replaced_by_python(monkeypatch):
     assert run.event_data["results"]["venue"]["id"] == selected[0]
 
 
-def test_prepared_candidates_not_reinjected_when_specialist_searches_again(monkeypatch):
+def test_prepared_candidates_not_reinjected_when_specialist_searches_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une nouvelle recherche identique du spécialiste ne réinjecte pas les candidats préparés."""
     run = prepared({"city": "Namur"})
     _, _, _, decision = create_all_agents()
     observations = []
 
-    def fake(messages, **kwargs):
+    def fake(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Relance la recherche préparée, vérifie sa réutilisation puis choisit le premier candidat."""
         if len(messages) == 2:
             return message(None, call("get_venues", city="Namur", limit=5))
         observations.extend(copy.deepcopy(messages))
@@ -1451,7 +1615,9 @@ def test_prepared_candidates_not_reinjected_when_specialist_searches_again(monke
     assert "candidates" not in json.loads(observations[-1]["content"])
 
 
-def test_venue_candidates_exclude_insufficient_capacity_without_supplier_exclusivity(monkeypatch):
+def test_venue_candidates_exclude_insufficient_capacity_without_supplier_exclusivity(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que les salles trop petites sont exclues sans imposer d'exclusivité de fournisseur."""
     run = prepared({"guests": 100, "provider_filters": {"ids": ["005"]}}, ["venue", "provider"])
     first = copy.deepcopy(run.catalogs["venue"][0])
     second = copy.deepcopy(first)
@@ -1466,7 +1632,8 @@ def test_venue_candidates_exclude_insufficient_capacity_without_supplier_exclusi
     assert run.event_data["results"]["providers"][0]["id"] == "005"
 
 
-def test_overnight_schedule_and_requested_weekday():
+def test_overnight_schedule_and_requested_weekday() -> None:
+    """Vérifie l'horaire de nuit, le jour de semaine demandé et le refus d'une date non future."""
     run = prepared({"weekday": "saturday"}, ["planning"])
     run.validate_planning('{"start":"2026-11-28T20:00","end":"2026-11-29T02:00"}')
     with pytest.raises(ValueError, match="postérieure"):
@@ -1479,7 +1646,8 @@ def test_overnight_schedule_and_requested_weekday():
 
 
 @pytest.mark.parametrize("category", ["venue", "catering", "provider"])
-def test_optional_search_filters_can_be_missing_or_null(category):
+def test_optional_search_filters_can_be_missing_or_null(category: str) -> None:
+    """Vérifie que les filtres de recherche peuvent être absents ou nuls, mais pas inconnus."""
     assert search_candidates(category)["status"] == "matched"
     assert search_candidates(category, None)["status"] == "matched"
     assert search_candidates(category, {"unknown": None})["status"] == "invalid_filters"
@@ -1493,13 +1661,17 @@ def test_optional_search_filters_can_be_missing_or_null(category):
     ("Organise une soirée électronique luxueuse pour 150 personnes à Namur, un samedi soir.",
      {"city": "Namur", "guests": 150, "weekday": "saturday", "preferences": "Électronique, luxueuse"}),
 ], ids=["scenario_A", "scenario_B", "scenario_C"])
-def test_requested_scenarios_complete_with_real_agents_and_mocked_llm(monkeypatch, user_request, requirements):
+def test_requested_scenarios_complete_with_real_agents_and_mocked_llm(
+        monkeypatch: pytest.MonkeyPatch, user_request: str, requirements: dict[str, Any]) -> None:
+    """Vérifie que les scénarios demandés aboutissent avec les vrais agents et un LLM simulé."""
     phases, agents_seen = [], []
     planning = {"start": "2026-12-19T20:00", "end": "2026-12-20T02:00"}
     next_day = Mock(wraps=tools.get_next_day)
     monkeypatch.setattr("model.agents.agents.get_next_day", next_day)
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Joue chaque spécialiste et les phases successives du Supervisor."""
         agents_seen.append(agent)
         if agent != "Supervisor":
             payload = json.loads(messages[1]["content"])
@@ -1549,14 +1721,16 @@ BIRTHDAY_EMAIL = ("Trouve une salle à Namur pour un anniversaire de 100 personn
                   "pour demander un devis. Je veux valider le message avant toute utilisation.")
 
 
-def test_birthday_first_search_retains_city_and_all_structured_constraints(monkeypatch):
+def test_birthday_first_search_retains_city_and_all_structured_constraints(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que la première recherche d'anniversaire garde la ville et toutes les contraintes structurées."""
     run = EventRun(BIRTHDAY_EMAIL)
     _, _, _, decision = create_all_agents()
     run.remember({"event_type": "anniversaire", "guests": "100", "budget_total": 5000,
                   "venue_filters": {"equipment": ["bar"], "rental_period": "soiree"}}, ["venue"])
     run.record("budget", {"status": "success", "result": {"venue": 1, "catering": 0, "provider": 0}})
 
-    def fake(messages, **kwargs):
+    def fake(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Vérifie les filtres et les candidats transmis puis choisit le premier."""
         payload = json.loads(messages[1]["content"])
         filters = payload["search"]["filters"]
         assert filters == {"city": "Namur", "event_type": "anniversaire", "guests": 100,
@@ -1572,12 +1746,16 @@ def test_birthday_first_search_retains_city_and_all_structured_constraints(monke
 
 
 @pytest.mark.parametrize("bad", [None, "", "Je choisis cette salle.", '{"id":'])
-def test_decision_empty_non_json_or_partial_output_has_one_compact_repair(monkeypatch, bad):
+def test_decision_empty_non_json_or_partial_output_has_one_compact_repair(
+        monkeypatch: pytest.MonkeyPatch, bad: str | None) -> None:
+    """Vérifie qu'une sortie vide, non JSON ou partielle de la décision n'a droit qu'à une réparation compacte."""
     run = EventRun(BIRTHDAY_EMAIL)
     _, _, _, decision = create_all_agents()
     calls = []
 
-    def fake(messages, tools=None, **kwargs):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             **kwargs: Any) -> SimpleNamespace:
+        """Renvoie d'abord la mauvaise sortie, puis une sélection valide lors de la réparation."""
         calls.append(copy.deepcopy(messages))
         if len(calls) == 1:
             assert tools
@@ -1593,7 +1771,8 @@ def test_decision_empty_non_json_or_partial_output_has_one_compact_repair(monkey
     assert len(calls) == 2
 
 
-def test_temporary_json_error_is_bounded_but_not_a_permanent_result(monkeypatch):
+def test_temporary_json_error_is_bounded_but_not_a_permanent_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une erreur JSON temporaire est bornée sans devenir un résultat définitif."""
     run = EventRun(BIRTHDAY_EMAIL)
     _, _, _, decision = create_all_agents()
     chat = Mock(return_value=message("pas du JSON"))
@@ -1614,12 +1793,15 @@ def test_temporary_json_error_is_bounded_but_not_a_permanent_result(monkeypatch)
 
 
 @pytest.mark.parametrize("second_reply", ["valid", "invalid", "interrupted", "tools"])
-def test_interrupted_decision_gets_at_most_one_repair(monkeypatch, second_reply):
+def test_interrupted_decision_gets_at_most_one_repair(monkeypatch: pytest.MonkeyPatch, second_reply: str) -> None:
+    """Vérifie qu'une décision interrompue n'a droit qu'à une seule réparation."""
     run = EventRun(BIRTHDAY_EMAIL)
     _, _, _, decision = create_all_agents()
     calls = []
 
-    def fake(messages, tools=None, **kwargs):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             **kwargs: Any) -> SimpleNamespace:
+        """Interrompt la première réponse puis renvoie la seconde réponse paramétrée."""
         calls.append(1)
         if len(calls) == 1 or second_reply == "interrupted":
             raise llm.SortieInterrompue("Réponse du modèle interrompue : length")
@@ -1636,7 +1818,8 @@ def test_interrupted_decision_gets_at_most_one_repair(monkeypatch, second_reply)
         assert result["error_kind"] == "temporary_output" and run.event_data["results"]["venue"] is None
 
 
-def test_provider_diagnostics_keep_raw_output_and_reasoning_count(monkeypatch, tmp_path):
+def test_provider_diagnostics_keep_raw_output_and_reasoning_count(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Vérifie que le journal garde la sortie brute du fournisseur et le nombre de jetons de raisonnement."""
     logfile = tmp_path / "logs.jsonl"
     monkeypatch.setattr(llm, "FICHIER_TRACES", logfile)
     monkeypatch.setattr(llm, "JOURNAL", [])
@@ -1659,13 +1842,17 @@ def test_provider_diagnostics_keep_raw_output_and_reasoning_count(monkeypatch, t
 
 
 @pytest.mark.parametrize("approved", [True, False])
-def test_birthday_venue_then_writer_then_human_approval_without_sending(monkeypatch, approved):
+def test_birthday_venue_then_writer_then_human_approval_without_sending(
+        monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
+    """Vérifie l'enchaînement salle, plan approuvé, rédaction et approbation humaine sans aucun envoi."""
     stages = []
     draft = {}
     approval = Mock(side_effect=[{"approved": True}, {"approved": approved}])
     monkeypatch.setattr(tools, "ask_user", approval)
 
-    def fake(messages, tools=None, agent=None):
+    def fake(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+             agent: str | None = None) -> SimpleNamespace:
+        """Joue le Supervisor, le spécialiste salle et le rédacteur en vérifiant leurs entrées."""
         stages.append(agent)
         assert all("send" not in tool["function"]["name"] for tool in tools or [])
         if agent == "decision making agent":
@@ -1707,7 +1894,8 @@ def test_birthday_venue_then_writer_then_human_approval_without_sending(monkeypa
     assert draft["text"] in output and "Aucun email envoyé" in output
 
 
-def test_email_cannot_invent_venue_when_selection_failed(monkeypatch):
+def test_email_cannot_invent_venue_when_selection_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'email ne peut pas inventer de salle quand la sélection a échoué."""
     run = EventRun(BIRTHDAY_EMAIL)
     _, writer, _, decision = create_all_agents()
     result = run.delegate(decision, "Salle", "venue", requirements={"venue_filters": {"ids": []}})
@@ -1715,9 +1903,12 @@ def test_email_cannot_invent_venue_when_selection_failed(monkeypatch):
     approval = Mock(return_value={"approved": True})
     monkeypatch.setattr(tools, "ask_user", approval)
     draft = "Objet : Informations\nSalle et date à confirmer. Aucune réservation."
-    def write(messages, **kwargs):
+
+    def write(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Vérifie qu'aucune salle n'est transmise puis soumet le brouillon à l'approbation."""
         assert json.loads(messages[1]["content"])["venue"] is None
         return message(None, call("ask_user", message=draft))
+
     monkeypatch.setattr(agent_module, "chat", write)
     assert run.delegate(writer, "Email", "documents")["status"] == "success"
     assert run.delegate(writer, "Email", "documents")["status"] == "reused"
@@ -1726,7 +1917,8 @@ def test_email_cannot_invent_venue_when_selection_failed(monkeypatch):
     assert approval.call_count == 2
 
 
-def test_literal_city_case_and_negated_email_do_not_create_false_requirements():
+def test_literal_city_case_and_negated_email_do_not_create_false_requirements() -> None:
+    """Vérifie que la casse de la ville, un email refusé ou une ville niée ne créent pas de fausse exigence."""
     run = EventRun("Trouve une salle à Namur. Ne rédige pas un email.")
     run.remember({"city": "namur"})
     assert run.context("venue")["filters"]["city"] == "Namur"
@@ -1735,7 +1927,8 @@ def test_literal_city_case_and_negated_email_do_not_create_false_requirements():
 
 
 @pytest.mark.parametrize("city", [100, {"ville": "Namur"}])
-def test_invalid_city_type_does_not_break_the_run_or_drop_other_tasks(city):
+def test_invalid_city_type_does_not_break_the_run_or_drop_other_tasks(city: Any) -> None:
+    """Vérifie qu'une ville mal typée est refusée sans casser l'exécution ni retirer les autres tâches."""
     run = EventRun(BIRTHDAY_EMAIL)
     _, _, _, decision = create_all_agents()
     outcome = run.delegate(decision, "Salle", "venue", requirements={"city": city})

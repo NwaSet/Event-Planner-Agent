@@ -1,4 +1,4 @@
-"""Tokens consommés par demande et coût estimé, sans aucun appel au fournisseur.
+"""Permet de compter les tokens consommés par demande et d'en estimer le coût, sans appel au fournisseur.
 
 Les prix sont des tarifs indicatifs en dollars par million de tokens, choisis par
 l'utilisateur (LLM_PRICE_*_PER_M_ORCHESTRATOR et LLM_PRICE_*_PER_M_AGENTS) : un modèle
@@ -17,13 +17,22 @@ import argparse
 import json
 import math
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 PRICE_UNIT = "USD / million de tokens"
 
 
-def parse_price(value):
-    """Prix positif ou nul, sinon None (prix non configuré ou invalide)."""
+def parse_price(value: Any) -> float | None:
+    """Convertit un prix configuré en nombre positif ou nul.
+
+    Args:
+        value: Prix brut (texte du .env ou de la ligne de commande, virgule décimale acceptée).
+
+    Returns:
+        Prix en float, ou None si le prix n'est pas configuré ou invalide.
+    """
     if value is None:
         return None
     try:
@@ -33,11 +42,22 @@ def parse_price(value):
     return price if math.isfinite(price) and price >= 0 else None
 
 
-def new_usage():
+def new_usage() -> dict[str, Any]:
+    """Renvoie un compteur de consommation vide pour une nouvelle demande."""
     return {"agents": {}}
 
 
-def add_call(usage, agent, prompt_tokens, completion_tokens, model=None):
+def add_call(usage: dict[str, Any], agent: str, prompt_tokens: int | None, completion_tokens: int | None,
+             model: str | None = None) -> None:
+    """Ajoute un appel au modèle dans le compteur de la demande.
+
+    Args:
+        usage: Compteur de consommation de la demande, modifié sur place.
+        agent: Nom de l'agent qui a fait l'appel.
+        prompt_tokens: Tokens envoyés au modèle (0 si None).
+        completion_tokens: Tokens reçus du modèle (0 si None).
+        model: Modèle utilisé, ajouté une seule fois à la liste des modèles s'il est connu.
+    """
     stats = usage["agents"].setdefault(str(agent), {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
     stats["calls"] += 1
     stats["prompt_tokens"] += int(prompt_tokens or 0)
@@ -48,25 +68,48 @@ def add_call(usage, agent, prompt_tokens, completion_tokens, model=None):
             models.append(model)
 
 
-def _raw_cost(prompt_tokens, completion_tokens, price_input, price_output):
+def _raw_cost(prompt_tokens: int, completion_tokens: int, price_input: float | None,
+              price_output: float | None) -> float | None:
+    """Calcule le coût non arrondi en dollars ; None si l'un des deux prix manque."""
     if price_input is None or price_output is None:
         return None
     return (prompt_tokens * price_input + completion_tokens * price_output) / 1_000_000
 
 
-def cost(prompt_tokens, completion_tokens, price_input, price_output):
-    """Coût estimé ; None si l'un des deux prix manque."""
+def cost(prompt_tokens: int, completion_tokens: int, price_input: float | None,
+         price_output: float | None) -> float | None:
+    """Calcule le coût estimé d'une consommation, arrondi à six décimales.
+
+    Args:
+        prompt_tokens: Tokens envoyés au modèle.
+        completion_tokens: Tokens reçus du modèle.
+        price_input: Prix des tokens d'entrée en USD par million, ou None.
+        price_output: Prix des tokens de sortie en USD par million, ou None.
+
+    Returns:
+        Coût estimé en dollars, ou None si l'un des deux prix manque.
+    """
     raw = _raw_cost(prompt_tokens, completion_tokens, price_input, price_output)
     return None if raw is None else round(raw, 6)
 
 
-def summarize(usage, price_input=None, price_output=None, price_for=None):
-    """Bilan JSON sérialisable : détail par agent, total et coût éventuel.
+def summarize(usage: dict[str, Any] | None, price_input: float | None = None, price_output: float | None = None,
+              price_for: Callable[[str], tuple[float | None, float | None]] | None = None) -> dict[str, Any]:
+    """Construit le bilan JSON sérialisable de la consommation : détail par agent, total et coût éventuel.
 
     price_for(agent) -> (entrée, sortie) donne le tarif du modèle de chaque agent (orchestrateur
     et agents peuvent utiliser deux modèles) ; sans lui, price_input / price_output valent pour
     tous. Le total additionne les coûts des agents : il n'existe que si chaque agent est chiffré,
     pour ne jamais présenter un total sous-estimé.
+
+    Args:
+        usage: Compteur de consommation de la demande, ou None.
+        price_input: Prix commun des tokens d'entrée en USD par million, ou None.
+        price_output: Prix commun des tokens de sortie en USD par million, ou None.
+        price_for: Fonction qui renvoie le tarif (entrée, sortie) du modèle d'un agent.
+
+    Returns:
+        Bilan avec les clés « agents », « total », « models », « prices » et « estimate ».
     """
     price_for = price_for or (lambda agent: (price_input, price_output))
     agents, raw_costs, by_agent = {}, [], {}
@@ -90,8 +133,20 @@ def summarize(usage, price_input=None, price_output=None, price_for=None):
             "estimate": "Coût indicatif calculé avec les prix configurés, pas une facture."}
 
 
-def read_log(path):
-    """Usage regroupé par identifiant de demande ; lignes illisibles ignorées et comptées."""
+def read_log(path: Path | str) -> tuple[dict[str, dict[str, Any]], int]:
+    """Lit le journal des appels LLM et regroupe la consommation par identifiant de demande.
+
+    Les lignes illisibles sont ignorées et comptées.
+
+    Args:
+        path: Chemin du journal JSON Lines (data/logs/logs.jsonl).
+
+    Returns:
+        Couple (consommation par identifiant de demande, nombre de lignes illisibles).
+
+    Raises:
+        OSError: Si le journal ne peut pas être ouvert.
+    """
     requests, invalid = {}, 0
     with Path(path).open(encoding="utf-8") as stream:
         for line in stream:
@@ -106,7 +161,8 @@ def read_log(path):
     return requests, invalid
 
 
-def _report(argv=None):
+def _report(argv: list[str] | None = None) -> int:
+    """Affiche en ligne de commande le coût estimé des demandes du journal, puis renvoie 0."""
     from rich.console import Console
     from rich.table import Table
 
@@ -127,7 +183,8 @@ def _report(argv=None):
     if agents_given and (agents_input is None or agents_output is None):
         parser.error("--input-agents et --output-agents vont ensemble : nombres positifs ou nuls attendus.")
 
-    def price_for(agent):
+    def price_for(agent: str) -> tuple[float | None, float | None]:
+        """Renvoie le tarif des agents spécialisés s'il est fourni, sinon celui du Supervisor."""
         if agents_given and agent != "Supervisor":
             return agents_input, agents_output
         return price_input, price_output

@@ -1,12 +1,27 @@
-"""Exécuter une nouvelle conversation et conserver son résultat ; aucune interface."""
+"""Contrôleur : exécute les tours de conversation avec l'orchestrateur et sauvegarde leur résultat.
 
+Fait le lien entre les vues (terminal, Streamlit), le modèle (orchestrateur) et le DAO des conversations ;
+ne contient aucune interface.
+"""
+
+from collections.abc import Callable
 from copy import deepcopy
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from dao.conversation_dao import ConversationError, create_conversation, save_conversation
 from model.trace import clean_text
 
+if TYPE_CHECKING:
+    from model.agent import Agent
 
-def _create_orchestrator(*, require_configuration=True):
+
+def _create_orchestrator(*, require_configuration: bool = True) -> "Agent":
+    """Vérifie la configuration LLM, démarre le suivi d'une nouvelle demande et crée l'orchestrateur.
+
+    Une configuration incomplète n'est bloquante que si require_configuration est vrai (les réponses
+    traitées uniquement en Python n'en ont pas besoin).
+    """
     # Les imports LLM et la configuration ne sont nécessaires qu'à une nouvelle exécution.
     from model import llm
     from model.event_orchestrator import create_orchestrator
@@ -20,14 +35,41 @@ def _create_orchestrator(*, require_configuration=True):
     return create_orchestrator()
 
 
-def run_conversation(request, *, directory=None, orchestrator_factory=None):
-    """Créer une conversation puis traiter son premier message."""
+def run_conversation(request: str, *, directory: Path | str | None = None,
+                     orchestrator_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+    """Crée une conversation puis traite son premier message.
+
+    Args:
+        request: Première demande de l'utilisateur.
+        directory: Dossier des conversations ; celui du projet si None.
+        orchestrator_factory: Fabrique d'orchestrateur (utilisée par les tests) ; l'orchestrateur réel si None.
+
+    Returns:
+        Conversation mise à jour avec la réponse, le statut et l'état de l'événement.
+
+    Raises:
+        ConversationError: Si la demande est vide ou si la conversation ne peut pas être sauvegardée.
+    """
     conversation = create_conversation(request)
     return _run_turn(conversation, request, directory, orchestrator_factory)
 
 
-def continue_conversation(conversation, request, *, directory=None, orchestrator_factory=None):
-    """Un nouveau tour dans le même fichier ; charger seul ne déclenche aucune exécution."""
+def continue_conversation(conversation: dict[str, Any], request: str, *, directory: Path | str | None = None,
+                          orchestrator_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+    """Exécute un nouveau tour dans le même fichier ; charger seul ne déclenche aucune exécution.
+
+    Args:
+        conversation: Conversation existante ; elle est copiée, l'original n'est pas modifié.
+        request: Nouveau message de l'utilisateur.
+        directory: Dossier des conversations ; celui du projet si None.
+        orchestrator_factory: Fabrique d'orchestrateur (utilisée par les tests) ; l'orchestrateur réel si None.
+
+    Returns:
+        Copie de la conversation mise à jour avec la réponse, le statut et l'état de l'événement.
+
+    Raises:
+        ConversationError: Si le message est vide ou si la conversation ne peut pas être sauvegardée.
+    """
     if not isinstance(request, str) or not request.strip():
         raise ConversationError("Le message doit être non vide.")
     conversation = deepcopy(conversation)
@@ -35,7 +77,13 @@ def continue_conversation(conversation, request, *, directory=None, orchestrator
     return _run_turn(conversation, request, directory, orchestrator_factory)
 
 
-def _run_turn(conversation, request, directory, orchestrator_factory):
+def _run_turn(conversation: dict[str, Any], request: str, directory: Path | str | None,
+              orchestrator_factory: Callable[[], Any] | None) -> dict[str, Any]:
+    """Exécute un tour de l'orchestrateur, détermine le statut et sauvegarde la conversation avant et après.
+
+    Les erreurs et interruptions deviennent une réponse et un statut ; une ConversationError levée par la
+    sauvegarde finale transporte la conversation en mémoire dans son attribut conversation.
+    """
     conversation["status"] = "running"
     save_conversation(conversation, directory)  # conserver la demande avant tout appel LLM
     orchestrator = None

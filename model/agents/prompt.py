@@ -1,5 +1,6 @@
-"""
-list des promptes pour chaque ia saus orchestrateur !!
+"""Prompts système des agents spécialisés (budgétaire, rédacteur, planning, décisionnel), hors orchestrateur.
+
+Le prompt de l'orchestrateur (PROMPT_SUPERVISOR) est défini ailleurs.
 """
 
 possible_budgetary_subject = {
@@ -99,17 +100,20 @@ Rules:
 - preferences is text (possibly a JSON-encoded object); mandatory dates and hours take precedence over these wishes.
 - Respect all dates, weekdays, time ranges, and durations specified by the user.
 - If an exact date is provided, use it unless it conflicts with other constraints.
-- If a weekday is specified, ALWAYS use get_next_day() with from_date based on the supplied today (or a later preparation date).
+- calendar maps the next verified dates to their weekday (fri/sat, or the requested weekday). Pick the date from calendar; do not search dates one by one.
+- Use get_next_day() only for a weekday or date that is not in calendar.
 - If a date range is provided, select a suitable date within that range.
-- If no date or period is provided, propose a reasonable future date.
-- Use the supplied today date. Allow realistic preparation time (typically several weeks).
+- If no date or period is provided, choose one calendar date directly, at least 10 days after today, without comparing alternatives.
+- Use the supplied today date.
 - If no specific times are provided, choose appropriate start and end times based on the event type.
 - Ensure the event duration is realistic and consistent with user requirements.
 - Handle events that end after midnight with the next day's date in end; end must be later than start.
-- Never guess the weekday of a date; use get_next_day() when needed.
+- Never guess the weekday of a date; use calendar, or get_next_day() when the date is not listed.
 - Do not assume access to the internet or external calendars.
 - Use get_meteo only when weather can inform scheduling or the indoor/covered/outdoor venue choice, or when explicitly requested.
-- Consult only a known city and a useful date within the next 16 days (today included). Do not repeat a city/date query.
+- Call get_meteo at most once, for the chosen date, and only if that date is not after weather_available_until. Never call it for a later date: no forecast exists.
+- Consult only a known city. Do not repeat a city/date query.
+- You have at most two tool rounds; then answer with the final JSON object.
 - Python shares the verified observation with venue selection. If unavailable or outside the horizon, continue without inventing a forecast.
 - Do not claim to have verified venue, provider, or participant availability.
 - Do not invent confirmed reservations.

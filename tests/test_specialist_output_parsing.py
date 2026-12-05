@@ -1,5 +1,9 @@
-"""Réponses de spécialistes rédigées avant l'objet JSON (DeepSeek V4 Flash, journal du 30/11)."""
+"""Teste l'extraction de l'objet JSON final des réponses de spécialistes rédigées avant cet objet.
+
+Cas réels issus de DeepSeek V4 Flash (journal du 30/11) : texte libre suivi d'un bloc ```json.
+"""
 import json
+from typing import Any
 
 import pytest
 
@@ -14,7 +18,8 @@ DEEPSEEK_MULTILINE = (" slightly more common for evening events.\n\nLet me go wi
                       "```json\n{\n  \"start\": \"2026-12-19T20:00\",\n  \"end\": \"2026-12-19T23:59\"\n}\n```")
 
 
-def test_pure_json_is_unchanged():
+def test_pure_json_is_unchanged() -> None:
+    """Vérifie qu'une réponse en JSON pur est analysée telle quelle."""
     assert parse_object('{"start": "2026-12-18T19:00", "end": "2026-12-18T23:00"}') == \
         {"start": "2026-12-18T19:00", "end": "2026-12-18T23:00"}
 
@@ -28,11 +33,13 @@ def test_pure_json_is_unchanged():
      {"id": "traiteur_076", "formula_id": "formule_02", "meta": {"x": 1}}),
     ("```\n{\"id\": \"salle_054\"}\n```", {"id": "salle_054"}),
 ])
-def test_final_object_of_a_written_answer_is_extracted(text, expected):
+def test_final_object_of_a_written_answer_is_extracted(text: str, expected: dict[str, Any]) -> None:
+    """Vérifie que l'objet JSON final d'une réponse rédigée est extrait, avec ou sans bloc de code."""
     assert parse_object(text) == expected
 
 
-def test_only_the_last_block_or_the_trailing_object_is_used():
+def test_only_the_last_block_or_the_trailing_object_is_used() -> None:
+    """Vérifie que seul le dernier bloc ou l'objet final est retenu, jamais un objet au milieu du texte."""
     two_blocks = "Brouillon : ```json\n{\"id\": \"salle_010\"}\n``` puis final : ```json\n{\"id\": \"salle_054\"}\n```"
     assert load_json_object(two_blocks) == {"id": "salle_054"}
     middle = "J'hésite avec {\"id\": \"salle_010\"} mais je n'ai pas conclu."
@@ -41,17 +48,20 @@ def test_only_the_last_block_or_the_trailing_object_is_used():
 
 
 @pytest.mark.parametrize("text", ["Aucune date possible.", "", "```json\n{invalide}\n```", "[1, 2]"])
-def test_answers_without_a_valid_object_are_still_refused(text):
+def test_answers_without_a_valid_object_are_still_refused(text: str) -> None:
+    """Vérifie qu'une réponse sans objet JSON valide est toujours refusée."""
     with pytest.raises(ValueError):
         parse_object(text)
 
 
-def test_business_error_inside_a_written_answer_is_still_a_task_impossible():
+def test_business_error_inside_a_written_answer_is_still_a_task_impossible() -> None:
+    """Vérifie qu'une erreur métier dans une réponse rédigée lève toujours TaskImpossible."""
     with pytest.raises(TaskImpossible, match="Aucune salle"):
         parse_object('Après recherche :\n```json\n{"error": "Aucune salle compatible."}\n```')
 
 
-def test_planning_validation_accepts_the_logged_deepseek_answer_and_keeps_its_rules():
+def test_planning_validation_accepts_the_logged_deepseek_answer_and_keeps_its_rules() -> None:
+    """Vérifie que la validation du planning accepte la réponse DeepSeek journalisée et ses règles."""
     run = EventRun("Organise une soirée à Namur pour 100 personnes.")
     run.today = "2026-11-30"
     run.validate_planning(DEEPSEEK_FENCED)  # même règles qu'avant : format, date future…

@@ -1,7 +1,13 @@
-"""Dix scénarios académiques sur les vrais JSON, LLM et géocodage simulés."""
+"""Teste dix scénarios académiques sur les vrais catalogues JSON, avec LLM et géocodage simulés.
+
+Couvre aussi l'application des filtres de recherche, la chaîne complète des cinq agents jusqu'aux
+validations de l'utilisateur et l'intégrité des identifiants des catalogues.
+"""
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -16,7 +22,8 @@ from model.event_state import EventRun
 
 
 @pytest.fixture(autouse=True)
-def simulated_only(monkeypatch):
+def simulated_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Coupe les traces et fait échouer tout appel au LLM qu'un test n'a pas explicitement simulé."""
     monkeypatch.setattr(trace, "tracer", Mock())
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=AssertionError("LLM non simulé")))
 
@@ -36,8 +43,11 @@ SCENARIOS = [
 
 
 @pytest.mark.parametrize("name,user_request,city,guests,event,venue,catering,provider", SCENARIOS, ids=[s[0] for s in SCENARIOS])
-def test_ten_scenarios_keep_comparison_and_strict_failure(monkeypatch, name, user_request, city, guests, event, venue, catering, provider):
-    run = EventRun(user_request, interactive=True)
+def test_ten_scenarios_keep_comparison_and_strict_failure(
+        monkeypatch: pytest.MonkeyPatch, name: str, user_request: str, city: str, guests: int, event: str,
+        venue: dict[str, Any], catering: dict[str, Any], provider: dict[str, Any]) -> None:
+    """Vérifie que chaque scénario compare plusieurs candidats et échoue s'il n'existe aucune offre."""
+    run =EventRun(user_request, interactive=True)
     requirements = {"city": city, "guests": guests, "event_type": event,
                     "venue_constraints": venue, "catering_constraints": catering,
                     "provider_constraints": provider, "rental_period": "soiree"}
@@ -47,11 +57,12 @@ def test_ten_scenarios_keep_comparison_and_strict_failure(monkeypatch, name, use
     _, _, _, decision = create_all_agents()
     comparisons = []
 
-    def choose(messages, **kwargs):
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Simule l'agent de décision : vérifie les candidats reçus et choisit le dernier."""
         payload = json.loads(messages[1]["content"])
         rows = payload["search"]["candidates"]
         assert len(rows) >= 2, (name, payload["task"], payload["search"])
-        # The simulated model deliberately chooses a later candidate, never Python's first.
+        # Le modèle simulé choisit volontairement un candidat plus loin, jamais le premier renvoyé par Python.
         row = rows[-1]
         comparisons.append((payload["task"], len(rows), row["id"]))
         selected = {"id": row["id"]}
@@ -88,7 +99,8 @@ def test_ten_scenarios_keep_comparison_and_strict_failure(monkeypatch, name, use
         assert all("max_budget" not in run.context(c)["filters"] for c in ("venue", "catering", "provider"))
 
 
-def test_soft_outdoor_preference_is_not_promoted_to_nested_filter():
+def test_soft_outdoor_preference_is_not_promoted_to_nested_filter() -> None:
+    """Vérifie qu'un « extérieur si possible » reste une préférence et non un filtre imposé."""
     run = EventRun("Un événement à Namur, extérieur si possible", interactive=True)
     cleaned = run.supervisor_requirements({"space_type": "exterieur", "venue_constraints": {"space_type": "exterieur"}})
     assert "space_type" not in cleaned and "venue_constraints" not in cleaned
@@ -97,7 +109,8 @@ def test_soft_outdoor_preference_is_not_promoted_to_nested_filter():
     assert strict.supervisor_requirements({"venue_constraints": {"space_type": "exterieur"}})["venue_constraints"]["space_type"] == "exterieur"
 
 
-def test_required_equipment_and_specialized_venue_are_enforced():
+def test_required_equipment_and_specialized_venue_are_enforced() -> None:
+    """Vérifie que les équipements exigés et la spécialisation des salles sont imposés par la recherche."""
     options = search_candidates("venue", {"city": "Namur", "equipment": ["piste_de_danse", "bar"]})
     assert options["status"] == "matched"
     assert all("piste_de_danse" in r["equipements"] and "bar" in r["equipements"] for r in options["candidates"])
@@ -107,10 +120,11 @@ def test_required_equipment_and_specialized_venue_are_enforced():
     assert search_candidates("provider", {"ids": ["030"]}, context={"venue": venue})["status"] == "matched"
 
 
-def test_neighboring_services_can_cross_province_without_logistic_checks(monkeypatch):
+def test_neighboring_services_can_cross_province_without_logistic_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un service voisin peut venir d'une autre province sauf si la province est imposée."""
     catalogs = load_catalogs()
-    venue = catalogs["venue"][9]  # Namur, no imposed supplier.
-    other = copy.deepcopy(catalogs["catering"][0])  # Brussels.
+    venue = catalogs["venue"][9]  # Namur, sans fournisseur imposé.
+    other = copy.deepcopy(catalogs["catering"][0])  # Bruxelles.
     catalogs["catering"] = [other]
     rank = Mock(return_value=["Bruxelles"])
     monkeypatch.setattr(tools, "select_filtered", rank)
@@ -120,24 +134,29 @@ def test_neighboring_services_can_cross_province_without_logistic_checks(monkeyp
     rank.assert_called_once()
     assert "province" not in result["filters"]
     strict = search_candidates("catering", {"province": "Namur"}, catalogs=catalogs, context={"venue": venue})
-    assert strict["status"] == "no_match"  # An explicitly imposed location is still mandatory.
+    assert strict["status"] == "no_match"  # Un lieu imposé explicitement reste obligatoire.
 
 
-def message(content=None, *calls):
+def message(content: str | None = None, *calls: SimpleNamespace) -> SimpleNamespace:
+    """Construit une fausse réponse du LLM avec un texte et d'éventuels appels d'outils."""
     return SimpleNamespace(content=content, tool_calls=list(calls) or None)
 
 
-def call(name, **args):
+def call(name: str, **args: Any) -> SimpleNamespace:
+    """Construit un faux appel d'outil dont les arguments sont sérialisés en JSON."""
     return SimpleNamespace(id=name, function=SimpleNamespace(name=name, arguments=json.dumps(args)))
 
 
-def test_all_five_agents_finance_writer_approvals_and_saved_ids(monkeypatch, tmp_path):
+def test_all_five_agents_finance_writer_approvals_and_saved_ids(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Vérifie l'enchaînement des cinq agents, du budget, des deux validations et des identifiants sauvés."""
     observed = []
     stages = iter(["requirements", "delegate"])
     schedule = {"start": "2027-06-12T19:00", "end": "2027-06-13T01:00"}
     draft = "Objet : Repas complet\nMerci de confirmer la disponibilité de la formule proposée."
 
-    def simulate(messages, agent=None, **kwargs):
+    def simulate(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule la réponse du LLM propre à chaque agent et contrôle ce que reçoit le rédacteur."""
         observed.append(agent)
         payload = json.loads(messages[1]["content"])
         if agent == "Supervisor":
@@ -190,14 +209,18 @@ def test_all_five_agents_finance_writer_approvals_and_saved_ids(monkeypatch, tmp
         assert conversation["event_data"]["results"][category] == selections[category]
 
 
-def test_supervisor_reports_real_no_match_without_a_selection(monkeypatch):
+def test_supervisor_reports_real_no_match_without_a_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que le Supervisor signale une absence réelle d'offre sans inventer de sélection."""
     stages = iter([
         message(None, call("revise_event", requirements={"city": "Namur", "guests": 1000000, "event_type": "soiree"}, tasks=["venue"])),
         message(None, call("decision_making_agent", category="venue", instruction="Salle pour 1000000 personnes")),
     ])
-    def simulate(messages, agent=None, **kwargs):
+
+    def simulate(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule le Supervisor en renvoyant tour à tour les réponses prévues."""
         assert agent == "Supervisor"
         return next(stages)
+
     monkeypatch.setattr(agent_module, "chat", simulate)
     supervisor = create_orchestrator()
     text = supervisor.run("Soirée à Namur pour 1000000 personnes", interactive=True)
@@ -205,7 +228,8 @@ def test_supervisor_reports_real_no_match_without_a_selection(monkeypatch):
     assert supervisor.event_data["results"]["venue"] is None and "Non résolu" in text
 
 
-def test_catalog_ids_offer_ids_counts_and_level_vocabulary():
+def test_catalog_ids_offer_ids_counts_and_level_vocabulary() -> None:
+    """Vérifie identifiants, nombre d'offres, vocabulaire des niveaux et absence de champs obsolètes."""
     catalogs = load_catalogs()
     for category, count, template in (("venue", 150, "salle_{:03}"), ("catering", 100, "traiteur_{:03}"), ("provider", 40, "{:03}")):
         assert [row["id"] for row in catalogs[category]] == [template.format(i) for i in range(1, count + 1)]

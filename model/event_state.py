@@ -1,10 +1,17 @@
-"""État métier d'un événement et contrôles d'un tour ; persistance assurée par le DAO."""
+"""Permet de tenir l'état métier d'un événement et de contrôler chaque tour de conversation.
+
+Couche Model : la classe EventRun conserve exigences, tâches, résultats et workflow (validations,
+archives), vérifie les sorties des spécialistes et produit les bilans ; la persistance est assurée par le DAO.
+Les fonctions du module normalisent les exigences, résument un plan et lisent les objets JSON des agents.
+"""
 
 import json
 import math
 import re
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING, Any
 
 from . import trace
 from .agents import tools
@@ -12,6 +19,9 @@ from .llm import description_erreur
 from .finance import amount, money, venue_cost, catering_cost, provider_cost, financial_lines
 from .agents.search import (CATALOGS, check_schedule, compact_tool, load_catalogs, search_candidates,
                             normalize_arguments, event_type_error)
+
+if TYPE_CHECKING:
+    from .agent import Agent
 
 
 PENDING = ("pending", "invalidated")
@@ -43,8 +53,16 @@ REQUIREMENT_PROPERTIES = {
 }
 
 
-def business_requirements(requirements):
-    """Lire les anciens noms sans conserver les paramètres techniques de pagination."""
+def business_requirements(requirements: Any) -> Any:
+    """Normalise les exigences métier en lisant les anciens noms, sans paramètres techniques de pagination.
+
+    Args:
+        requirements: Exigences à normaliser ; une valeur qui n'est pas un dict est renvoyée telle quelle.
+
+    Returns:
+        Copie des exigences avec les filtres `<catégorie>_filters` renommés en `<catégorie>_constraints`
+        et sans les anciens paramètres de facturation ni de pagination.
+    """
     if not isinstance(requirements, dict):
         return requirements
     result = deepcopy(requirements)
@@ -64,11 +82,21 @@ def business_requirements(requirements):
     return result
 
 
-def compact_plan(plan, revision):
-    """Photographie d'accord : contraintes et IDs, jamais les fiches catalogue."""
+def compact_plan(plan: dict[str, Any], revision: int) -> dict[str, Any]:
+    """Photographie un plan pour un accord : contraintes et identifiants, jamais les fiches catalogue.
+
+    Args:
+        plan: État de l'événement (ou ancien plan à plat) dont on extrait les décisions.
+        revision: Numéro de révision du plan auquel l'accord se rattache.
+
+    Returns:
+        Plan compact : exigences, planning, budget, identifiants retenus, météo et révision.
+    """
     results = plan.get("results", plan)
     providers = results.get("providers", [results["provider"]] if results.get("provider") else [])
-    def selection(value, *keys):
+
+    def selection(value: dict[str, Any] | None, *keys: str) -> dict[str, Any] | None:
+        """Renvoie les seules clés demandées d'une sélection, ou None si elle est vide."""
         return {key: value[key] for key in keys if key in value} if value else None
     return {"requirements": business_requirements(plan.get("requirements", {})),
             "planning": results.get("planning"), "budget": results.get("budget"),
@@ -78,12 +106,28 @@ def compact_plan(plan, revision):
             "weather": results.get("weather", []), "revision": revision}
 
 
-def encode(value):
+def encode(value: Any) -> str:
+    """Sérialise une valeur en JSON compact, stable (clés triées) et sans échappement ASCII.
+
+    Args:
+        value: Valeur sérialisable en JSON.
+
+    Returns:
+        Texte JSON compact.
+    """
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def first_weekday_date(text, today):
-    """Résoudre 'premier samedi de décembre' depuis la date du tour, sans année inventée."""
+def first_weekday_date(text: str, today: str) -> str | None:
+    """Résout « premier samedi de décembre » depuis la date du tour, sans année inventée.
+
+    Args:
+        text: Demande de l'utilisateur.
+        today: Date du tour au format YYYY-MM-DD.
+
+    Returns:
+        Date ISO résolue (année suivante si la date est déjà passée), ou None sans formulation reconnue.
+    """
     weekdays = "lundi mardi mercredi jeudi vendredi samedi dimanche".split()
     months = "janvier fevrier mars avril mai juin juillet aout septembre octobre novembre decembre".split()
     match = re.search(r"\bpremier (" + "|".join(weekdays) + r") (?:de |d['’])?(" + "|".join(months) + r")(?:\s+(20\d{2}))?\b", tools._normalize(text))
@@ -99,13 +143,22 @@ def first_weekday_date(text, today):
     return result.isoformat()
 
 
-def describe_filters(filters):
+def describe_filters(filters: dict[str, Any]) -> str:
+    """Décrit en français lisible les filtres de recherche appliqués.
+
+    Args:
+        filters: Filtres de recherche d'une catégorie (la clé `limit` est ignorée).
+
+    Returns:
+        Description « libellé : valeur » séparée par des points-virgules, ou « critères demandés ».
+    """
     labels = {"city": "ville", "province": "province", "event_type": "type d'événement",
               "guests": "effectif", "max_budget": "plafond en EUR", "rental_period": "location",
               "ids": "identifiants autorisés",
               "space_type": "espace"}
 
-    def display(value):
+    def display(value: Any) -> str:
+        """Renvoie l'affichage français d'une valeur de filtre (liste, booléen ou code)."""
         if isinstance(value, list):
             return ", ".join(display(item) for item in value) or "aucun"
         if isinstance(value, bool):
@@ -117,23 +170,35 @@ def describe_filters(filters):
                      for key, value in filters.items() if key != "limit") or "critères demandés"
 
 
-def normalize_preferences(value):
-    """Un seul format transmis aux agents : texte, sans perdre les clés d'un objet."""
+def normalize_preferences(value: Any) -> Any:
+    """Ramène les préférences au seul format transmis aux agents : du texte, sans perdre les clés.
+
+    Args:
+        value: Préférences fournies (texte ou objet).
+
+    Returns:
+        Le JSON compact d'un objet, ou la valeur inchangée dans les autres cas.
+    """
     return encode(value) if isinstance(value, dict) else value
 
 
 class TaskImpossible(Exception):
-    """Un spécialiste signale un conflit explicite : aucune réparation JSON à tenter."""
+    """Signale un conflit explicite rapporté par un spécialiste : aucune réparation JSON à tenter."""
 
 
 class ConstraintRevisionRequired(ValueError):
-    """Une délégation ne peut modifier implicitement une exigence persistante."""
+    """Signale qu'une délégation tente de modifier implicitement une exigence persistante."""
 
 
 class InvalidSavedState(ValueError):
-    """État sauvegardé inutilisable ; user_message est présentable tel quel par le contrôleur."""
+    """Signale un état sauvegardé inutilisable ; user_message est présentable tel quel par le contrôleur."""
 
-    def __init__(self, message):
+    def __init__(self, message: str) -> None:
+        """Construit l'exception et le message destiné à l'utilisateur.
+
+        Args:
+            message: Description du problème de l'état sauvegardé.
+        """
         super().__init__(message)
         self.user_message = (message + " La conversation ne peut pas être reprise ; "
                              "ouvrez une nouvelle conversation (l'historique reste consultable).")
@@ -143,19 +208,36 @@ class InvalidSavedState(ValueError):
 SPECIALIST_TEXT_LIMIT = 300
 
 
-def specialist_text(text):
+def specialist_text(text: str) -> str:
+    """Nettoie et borne un texte libre de spécialiste avant sa persistance.
+
+    Args:
+        text: Texte fourni par le spécialiste.
+
+    Returns:
+        Texte sans caractères de contrôle, limité à SPECIALIST_TEXT_LIMIT caractères.
+    """
     return trace.clean_text(text, SPECIALIST_TEXT_LIMIT).strip()
 
 
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 
-def load_json_object(text):
-    """JSON pur ; sinon l'objet final d'une réponse rédigée (« … ```json {…}``` » ou « … {…} »).
+def load_json_object(text: str) -> Any:
+    """Lit du JSON pur, sinon l'objet final d'une réponse rédigée (« … ```json {…}``` » ou « … {…} »).
 
     Certains modèles (DeepSeek…) écrivent leur raisonnement avant l'objet demandé. On ne retient
     que le dernier bloc ```json``` ou l'objet qui termine la réponse : jamais un objet perdu au
     milieu du texte. Le contenu est ensuite validé par les mêmes règles strictes.
+
+    Args:
+        text: Réponse brute du modèle.
+
+    Returns:
+        Valeur JSON décodée.
+
+    Raises:
+        ValueError: Si aucun JSON valide n'est trouvé (erreur de décodage du texte d'origine).
     """
     try:
         return json.loads(text)
@@ -175,7 +257,19 @@ def load_json_object(text):
     raise original
 
 
-def parse_object(text):
+def parse_object(text: str) -> dict[str, Any]:
+    """Décode la réponse d'un spécialiste en objet JSON, en traduisant son champ `error` en impossibilité.
+
+    Args:
+        text: Réponse brute du spécialiste.
+
+    Returns:
+        Objet JSON décodé.
+
+    Raises:
+        ValueError: Si la réponse n'est pas un objet JSON.
+        TaskImpossible: Si l'objet contient un champ `error` non vide.
+    """
     value = load_json_object(text)
     if not isinstance(value, dict):
         raise ValueError("Un objet JSON est attendu.")
@@ -185,7 +279,28 @@ def parse_object(text):
 
 
 class EventRun:
-    def __init__(self, request, max_llm_calls=24, max_delegations=8, *, event_data=None, interactive=False, messages=None):
+    """Porte l'état métier d'un événement pendant un tour et contrôle les délégations aux spécialistes.
+
+    L'état (exigences, tâches, résultats, workflow) est rechargé, validé puis enrichi par le Supervisor ;
+    Python vérifie chaque sortie, calcule les coûts et rédige les bilans sans faire de choix qualitatif.
+    """
+
+    def __init__(self, request: str, max_llm_calls: int = 24, max_delegations: int = 8, *,
+                 event_data: dict[str, Any] | None = None, interactive: bool = False,
+                 messages: list[dict[str, Any]] | None = None) -> None:
+        """Construit l'état du tour, en restaurant et réparant un état sauvegardé si fourni.
+
+        Args:
+            request: Demande de l'utilisateur pour ce tour.
+            max_llm_calls: Nombre maximal d'appels au modèle pendant le tour.
+            max_delegations: Nombre maximal de délégations aux spécialistes pendant le tour.
+            event_data: État sauvegardé de l'événement à reprendre ; nouvel événement si None.
+            interactive: True en mode conversationnel (validations au message suivant).
+            messages: Historique de la conversation ; seuls les messages utilisateur sont relus.
+
+        Raises:
+            InvalidSavedState: Si l'état sauvegardé a une structure irréparable.
+        """
         self.interactive = interactive
         self.turn_request = request
         self.user_requests = [item["content"] for item in messages or [] if item.get("role") == "user"] + [request]
@@ -307,8 +422,12 @@ class EventRun:
 
     PENDING_KINDS = ("clarification", "plan_approval", "email_approval")
 
-    def _check_restored_shape(self):
-        """Structure indispensable ; une incohérence irréparable donne un message clair, pas une exception brute."""
+    def _check_restored_shape(self) -> None:
+        """Vérifie la structure indispensable de l'état rechargé.
+
+        Une incohérence irréparable donne un message clair (InvalidSavedState), pas une exception brute ;
+        un accord ou une attente illisible est simplement abandonné.
+        """
         data, problems = self.event_data, []
         for key in ("requirements", "tasks", "results", "workflow"):
             if not isinstance(data[key], dict):
@@ -340,7 +459,8 @@ class EventRun:
             workflow["pending_input"] = None
             trace.tracer("EventRun", "INFO", "Question ou validation en attente illisible : ignorée.")
 
-    def _valid_pending(self, pending):
+    def _valid_pending(self, pending: Any) -> bool:
+        """Indique si une question ou validation en attente rechargée est complète et présentable."""
         if not isinstance(pending, dict) or pending.get("kind") not in self.PENDING_KINDS:
             return False
         if not isinstance(pending.get("content"), str) or not pending["content"].strip():
@@ -352,8 +472,8 @@ class EventRun:
         return pending["kind"] == "email_approval" or (isinstance(pending.get("plan"), dict)
                                                        and isinstance(pending.get("resume"), dict))
 
-    def _drop_invalid_requirements(self):
-        """Une exigence rechargée invalide est retirée (et signalée) au lieu d'être utilisée."""
+    def _drop_invalid_requirements(self) -> None:
+        """Retire (et signale) chaque exigence rechargée invalide au lieu de l'utiliser."""
         requirements = self.event_data["requirements"]
         for key, value in list(requirements.items()):
             spec = REQUIREMENT_PROPERTIES[key]
@@ -378,8 +498,8 @@ class EventRun:
                 requirements.pop(key)
                 trace.tracer("EventRun", "INFO", f"Exigence sauvegardée invalide ignorée : {key}.")
 
-    def _repair_selections(self):
-        """Une fiche disparue du catalogue (catalogue modifié) rouvre la sélection au lieu de bloquer."""
+    def _repair_selections(self) -> None:
+        """Rouvre la sélection dont la fiche a disparu du catalogue (catalogue modifié) au lieu de bloquer."""
         for category in CATALOGS:
             rows = self.catalogs[category]
             if not isinstance(rows, list):
@@ -396,8 +516,11 @@ class EventRun:
             if not valid:
                 self.invalidate(category, "Fiche du catalogue introuvable : une nouvelle sélection est nécessaire.")
 
-    def reconcile_budget_task(self):
-        """Une répartition ne bloque jamais un événement sans plafond global."""
+    def reconcile_budget_task(self) -> None:
+        """Aligne la tâche budget sur le plafond global, dont l'absence rend la répartition inutile.
+
+        Une répartition ne bloque jamais un événement sans plafond global.
+        """
         tasks = self.event_data["tasks"]
         if self.event_data["requirements"].get("budget_total") is None:
             if "budget" in tasks:
@@ -405,8 +528,20 @@ class EventRun:
         elif tasks.get("budget", {}).get("status") == "skipped":
             tasks["budget"] = {"status": "pending"}
 
-    def remember(self, requirements=None, tasks=None):
-        """Mémoriser les seuls éléments fournis avec une délégation, sans étape initiale."""
+    def remember(self, requirements: dict[str, Any] | None = None, tasks: list[str] | None = None) -> None:
+        """Mémorise les seuls éléments fournis avec une délégation, sans étape initiale.
+
+        Les exigences sont normalisées puis validées ; les choix devenus incompatibles sont réouverts.
+
+        Args:
+            requirements: Nouvelles exigences métier (peut contenir une liste `tasks` imbriquée).
+            tasks: Tâches annoncées pour l'événement.
+
+        Raises:
+            ValueError: Si les tâches ou exigences sont inconnues, invalides ou contradictoires.
+            ConstraintRevisionRequired: Si une exigence déjà enregistrée serait modifiée implicitement.
+            TaskImpossible: Si la date ou le planning imposé est déjà passé.
+        """
         if requirements is None and tasks is None:
             return
         if requirements is None:
@@ -523,7 +658,17 @@ class EventRun:
         if requirements.get("document_kind"):
             self.event_data["tasks"].setdefault("documents", {"status": "pending"})
 
-    def validate_planning(self, text, requirements=None):
+    def validate_planning(self, text: str, requirements: dict[str, Any] | None = None) -> None:
+        """Vérifie qu'un planning proposé est futur et respecte la date, le jour et les horaires imposés.
+
+        Args:
+            text: Planning JSON (start, end) produit par le spécialiste.
+            requirements: Exigences de référence ; celles de l'événement si None.
+
+        Raises:
+            ValueError: Si le planning est invalide ou ne respecte pas une exigence.
+            TaskImpossible: Si la réponse du spécialiste signale une erreur.
+        """
         req = requirements if requirements is not None else self.event_data["requirements"]
         planning = parse_object(text)
         start, _ = check_schedule(planning)
@@ -538,7 +683,16 @@ class EventRun:
         if req.get("planning") and planning != req["planning"]:
             raise ValueError("Les horaires imposés doivent être conservés.")
 
-    def validate_budget(self, text):
+    def validate_budget(self, text: str) -> None:
+        """Vérifie qu'une répartition du budget couvre les catégories demandées et somme à 1 (ou 0).
+
+        Args:
+            text: Répartition JSON {venue, catering, provider} en proportions.
+
+        Raises:
+            ValueError: Si les catégories ou les proportions sont invalides.
+            TaskImpossible: Si la réponse du spécialiste signale une erreur.
+        """
         budget = parse_object(text)
         categories = self.get_budget_context()["categories"]
         if categories is None:
@@ -554,7 +708,15 @@ class EventRun:
         if not math.isclose(sum(budget.values()), expected, abs_tol=1e-8):
             raise ValueError(f"La somme des proportions doit valoir {expected}.")
 
-    def selected_row(self, category):
+    def selected_row(self, category: str) -> dict[str, Any] | None:
+        """Renvoie la fiche catalogue actuellement sélectionnée pour une catégorie.
+
+        Args:
+            category: Catégorie de catalogue (venue, catering ou provider).
+
+        Returns:
+            Fiche catalogue retenue, ou None sans sélection ou si la fiche a disparu.
+        """
         if category == "provider":
             selection = self.event_data["results"]["providers"][0] if self.event_data["results"]["providers"] else None
         else:
@@ -564,8 +726,19 @@ class EventRun:
             return next((row for row in self.catalogs[category] if row["id"] == selection["id"]), None)
         return None
 
-    def context(self, task):
-        """Contexte de contrôle Python ; les fiches restent locales à la recherche."""
+    def context(self, task: str) -> dict[str, Any]:
+        """Construit le contexte de contrôle Python d'une tâche ; les fiches restent locales à la recherche.
+
+        Args:
+            task: Tâche concernée (planning, budget, documents ou catégorie de catalogue).
+
+        Returns:
+            Contexte de la tâche : filtres verrouillés (lieu, effectif, plafond…), planning, météo, demande.
+
+        Raises:
+            ConstraintRevisionRequired: Si un filtre de recherche relâche un filtre persistant.
+            ValueError: Si le lieu est contradictoire ou la province de la ville inconnue.
+        """
         if task == "planning":
             return self.get_planning_context()
         if task == "budget":
@@ -627,10 +800,14 @@ class EventRun:
                 "space_type": req.get("venue_constraints", {}).get("space_type"),
                 "preferences": req.get("preferences", "")}
 
-    def get_planning_context(self):
+    def get_planning_context(self) -> dict[str, Any]:
+        """Renvoie le contexte du spécialiste Planning : exigences de date, calendrier, salle et météo."""
         req = self.event_data["requirements"]
         fields = ("date", "weekday", "planning", "city", "music_end", "preferences")
-        context = {"requirements": {key: req[key] for key in fields if key in req}, "today": self.today}
+        context = {"requirements": {key: req[key] for key in fields if key in req}, "today": self.today,
+                   # Dates calculées par Python : plus de recherche jour par jour avec get_next_day.
+                   "calendar": tools.upcoming_dates(self.today, req.get("weekday")),
+                   "weather_available_until": tools.weather_available_until(self.today)}
         previous = next((item["result"] for item in reversed(self.event_data["workflow"]["decision_archive"])
                          if item["task"] == "planning"), None)
         if previous:
@@ -644,7 +821,8 @@ class EventRun:
             context["weather"] = weather
         return context
 
-    def get_budget_context(self):
+    def get_budget_context(self) -> dict[str, Any]:
+        """Renvoie le contexte de Budgetary : plafond, catégories demandées, répartition et coûts connus."""
         req = self.event_data["requirements"]
         categories = [key for key in CATALOGS if key in self.event_data["tasks"]]
         context = {"requirements": {key: req[key] for key in ("budget_total", "preferences") if key in req},
@@ -656,7 +834,16 @@ class EventRun:
             context["current_costs"] = {key: costs[key] for key in ("known", "deposit", "missing")}
         return context
 
-    def get_decision_context(self, category, context=None):
+    def get_decision_context(self, category: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Réduit le contexte d'une catégorie aux seules données utiles à Decision-Making.
+
+        Args:
+            category: Catégorie de catalogue (venue, catering ou provider).
+            context: Contexte déjà calculé ; recalculé avec context() si None.
+
+        Returns:
+            Contexte allégé, sans la demande, sans la fiche de salle (seul son identifiant) ni valeurs vides.
+        """
         context = deepcopy(self.context(category) if context is None else context)
         # La compatibilité est calculée en Python ; seul l'identifiant dépendant est utile au modèle.
         venue = context.pop("venue", None)
@@ -669,7 +856,8 @@ class EventRun:
                 context.pop(key, None)
         return {key: value for key, value in context.items() if value is not None and value != "" and value != {}}
 
-    def get_writer_context(self):
+    def get_writer_context(self) -> dict[str, Any]:
+        """Renvoie le contexte de Writer : document demandé, sélections, coûts utiles et accord du plan."""
         req = self.event_data["requirements"]
         approval = self.event_data["workflow"]["plan_approval"]
         document = self.event_data["tasks"].get("documents", {}).get("document")
@@ -694,18 +882,53 @@ class EventRun:
                 "revision": self.event_data["workflow"]["revision"],
                 "contact_note": "Coordonnées absentes du catalogue : ne pas inventer d'adresse. Brouillon uniquement ; aucune disponibilité ni réservation confirmée."}
 
-    def services_available(self, venue):
-        """Conserver les exclusions explicites lors du remplacement de salle."""
+    def services_available(self, venue: dict[str, Any]) -> bool:
+        """Indique si une salle reste acceptable, en conservant les exclusions explicites d'un remplacement.
+
+        Args:
+            venue: Fiche catalogue de la salle candidate.
+
+        Returns:
+            False si la salle a déjà été rejetée par l'utilisateur, True sinon.
+        """
         return venue["id"] not in self.event_data["workflow"]["rejected_venues"]
 
-    def search_options(self, task, filters, context, accept=None):
+    def search_options(self, task: str, filters: dict[str, Any], context: dict[str, Any],
+                       accept: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
+        """Recherche les candidats d'une catégorie et mémorise l'éventuel élargissement géographique.
+
+        Args:
+            task: Catégorie de catalogue recherchée.
+            filters: Filtres de recherche.
+            context: Contexte de la tâche (planning, salle, portée géographique…).
+            accept: Prédicat supplémentaire sur chaque fiche ; aucun si None.
+
+        Returns:
+            Résultat de search_candidates (statut, candidats, filtres, recherche de lieu).
+        """
         result = search_candidates(task, filters, catalogs=self.catalogs, context=context, accept=accept)
         if task == "venue":
             location = result.get("location_search")
             self.event_data["workflow"]["location_search"] = location if location and location["expanded"] else None
         return result
 
-    def delegate(self, agent, demande, task, *, requirements=None, tasks=None):
+    def delegate(self, agent: "Agent", demande: str, task: str, *, requirements: dict[str, Any] | None = None,
+                 tasks: list[str] | None = None) -> dict[str, Any]:
+        """Délègue une tâche à un spécialiste après avoir mémorisé les exigences et contrôlé le contexte.
+
+        Python verrouille les filtres, prépare les candidats, borne les tentatives, demande l'accord du
+        plan avant un email, puis valide et enregistre la sortie du spécialiste.
+
+        Args:
+            agent: Spécialiste chargé de la tâche ; ses outils sont remplacés le temps de l'appel.
+            demande: Consigne transmise par le Supervisor.
+            task: Tâche déléguée (planning, budget, venue, catering, provider ou documents).
+            requirements: Exigences métier fournies avec la délégation.
+            tasks: Tâches annoncées pour l'événement.
+
+        Returns:
+            Issue de la délégation (statut, résultat ou erreur), éventuellement réutilisée ou en attente.
+        """
         if isinstance(requirements, dict):
             requirements = {key.replace("_filters", "_constraints"): deepcopy(value)
                             for key, value in requirements.items()}
@@ -833,7 +1056,12 @@ class EventRun:
             proposed = list(result["candidates"])
             payload["search"] = result
 
-            def search(**extra):
+            def search(**extra: Any) -> dict[str, Any]:
+                """Relance la recherche du spécialiste avec des critères ajoutés.
+
+                Les filtres fixés ne sont jamais relâchés ; les candidats proposés sont remplacés
+                par ceux de la nouvelle recherche.
+                """
                 extra = normalize_arguments(extra, CATALOGS[task][2]["function"]["parameters"]["properties"])
                 if self.interactive:
                     if task == "catering":
@@ -859,7 +1087,8 @@ class EventRun:
             _, schema = compact_tool(task)
             agent.fonctions, agent.schemas = {schema["function"]["name"]: search}, [schema]
 
-            def validate(text):
+            def validate(text: str) -> None:
+                """Vérifie que la sélection désigne un candidat (et une offre) parmi ceux proposés."""
                 selected = parse_object(text)
                 offer_key = {"catering": "formula_id", "provider": "kit_id"}.get(task)
                 if set(selected) != ({"id", offer_key} if offer_key else {"id"}):
@@ -878,7 +1107,8 @@ class EventRun:
         elif task == "budget":
             validate = self.validate_budget
         else:
-            def approve(message):
+            def approve(message: Any) -> dict[str, Any]:
+                """Soumet le brouillon à l'utilisateur : attente au prochain message ou réponse immédiate."""
                 # Le texte validé doit être exactement le texte affiché : aucun code de contrôle
                 # du terminal ne peut en masquer une partie.
                 message = trace.clean_text(message) if isinstance(message, str) else message
@@ -896,7 +1126,8 @@ class EventRun:
 
             agent.fonctions, agent.schemas = {"ask_user": approve}, [tools.SCHEMA_ASK_USER]
 
-            def validate(text):
+            def validate(text: str) -> None:
+                """Vérifie qu'un email final est exactement le brouillon présenté avec ask_user."""
                 if self.document_kind() == "email":
                     if not approval:
                         raise ValueError("Présentez le brouillon complet avec ask_user avant de conclure.")
@@ -931,8 +1162,18 @@ class EventRun:
         outcome = self.record(task, outcome)
         return outcome
 
-    def begin_attempt(self, task, relevant):
-        """Deux tentatives par tour ; une erreur technique n'exige pas d'inventer de nouvelles contraintes."""
+    def begin_attempt(self, task: str, relevant: dict[str, Any]) -> dict[str, Any] | None:
+        """Ouvre une tentative ou renvoie le résultat réutilisé : deux tentatives par tour au plus.
+
+        Une erreur technique n'exige pas d'inventer de nouvelles contraintes pour être relancée.
+
+        Args:
+            task: Tâche à tenter.
+            relevant: Paramètres pertinents de la tentative, comparés à ceux de la précédente.
+
+        Returns:
+            Issue « reused » si aucune nouvelle tentative n'est permise, sinon None (tâche remise en attente).
+        """
         previous = self.event_data["tasks"].get(task, {})
         attempt = self.attempts.get(task, {"count": 0, "input": None})
         if previous.get("status") not in (None, *PENDING):
@@ -953,8 +1194,16 @@ class EventRun:
         self.event_data["tasks"][task] = {"status": "pending", **({"document": document} if document else {})}
         return None
 
-    def observe_weather(self, day, city):
-        """Conserver le résultat de l'outil actuel, une seule consultation par ville/date/run."""
+    def observe_weather(self, day: str, city: Any) -> dict[str, Any]:
+        """Consulte la météo et conserve le résultat, une seule consultation par ville/date/exécution.
+
+        Args:
+            day: Date demandée au format YYYY-MM-DD.
+            city: Ville fournie par le modèle ; remplacée par la commune de la salle si elle est choisie.
+
+        Returns:
+            Observation météo (disponible avec prévision, ou indisponible avec code et erreur).
+        """
         venue = self.selected_row("venue")
         city = venue["lieux"]["commune"] if venue else (city.strip() if isinstance(city, str) else city)
         if not venue and not self.known_city(city):
@@ -974,8 +1223,15 @@ class EventRun:
         self.event_data["results"]["weather"].append(observation)
         return deepcopy(observation)
 
-    def known_city(self, city):
-        """Ville demandée ou commune présente dans un catalogue."""
+    def known_city(self, city: Any) -> bool:
+        """Indique si la ville est celle demandée ou une commune présente dans un catalogue.
+
+        Args:
+            city: Nom de ville fourni par le modèle.
+
+        Returns:
+            True pour un nom connu (texte non vide de 80 caractères au plus), False sinon.
+        """
         if not isinstance(city, str) or not city.strip() or len(city) > 80:
             return False
         names = [self.event_data["requirements"].get("city")]
@@ -984,14 +1240,23 @@ class EventRun:
                 names.extend(name for row in self.catalogs[category] for name in tools.row_cities(row))
         return any(isinstance(name, str) and tools._normalize(name) == tools._normalize(city) for name in names)
 
-    def relevant_weather(self, city):
+    def relevant_weather(self, city: str | None) -> dict[str, Any] | None:
+        """Renvoie l'observation météo déjà consultée pour cette ville et le jour de l'événement.
+
+        Args:
+            city: Ville recherchée.
+
+        Returns:
+            Copie de l'observation correspondante, ou None si aucune ne convient.
+        """
         planning = self.event_data["results"]["planning"]
         day = planning["start"][:10] if planning else self.event_data["requirements"].get("date")
         return next((deepcopy(item) for item in self.event_data["results"]["weather"]
                      if day and city and item["date"] == day and isinstance(item["city"], str)
                      and tools._normalize(item["city"]) == tools._normalize(city)), None)
 
-    def can_repair(self):
+    def can_repair(self) -> bool:
+        """Indique si une tâche en échec peut encore être relancée pendant ce tour."""
         if self.event_data["workflow"]["pending_input"]:
             return False
         if self.plan_refused():
@@ -999,7 +1264,16 @@ class EventRun:
         return any(outcome.get("retryable", False) and self.attempts.get(task, {}).get("count", 0) < 2
                    for task, outcome in self.event_data["tasks"].items())
 
-    def record(self, task, outcome):
+    def record(self, task: str, outcome: dict[str, Any]) -> dict[str, Any]:
+        """Enregistre l'issue d'une tâche et propage ses effets sur les autres décisions.
+
+        Args:
+            task: Tâche concernée.
+            outcome: Issue brute (statut, résultat ou erreur).
+
+        Returns:
+            Issue normalisée avec la tâche, le type d'erreur et l'indicateur retryable.
+        """
         if outcome["status"] in ("invalid_filters", "limit", "blocked"):
             outcome = {**outcome, "code": outcome.get("code", outcome["status"]), "status": "error"}
         if isinstance(outcome.get("error"), str):
@@ -1051,8 +1325,11 @@ class EventRun:
                 self.reopen_changed_failures(failed)
         return outcome
 
-    def refresh_budget_scope(self):
-        """Une prestation ajoutée exige une allocation qui la couvre, pas un faux plafond nul."""
+    def refresh_budget_scope(self) -> None:
+        """Invalide la répartition du budget quand une prestation ajoutée n'y est pas couverte.
+
+        Une prestation ajoutée exige une allocation qui la couvre, pas un faux plafond nul.
+        """
         budget = self.event_data["results"]["budget"]
         if not budget or self.event_data["requirements"].get("budget_total") is None:
             return
@@ -1066,8 +1343,14 @@ class EventRun:
             self.invalidate("budget", "Nouvelle prestation : Budgetary doit réviser la répartition existante.")
             self.event_data["workflow"]["budget_categories"] = None
 
-    def material_change(self, reason):
-        """Les accords et textes restent attachés à leur ancienne version, jamais réutilisés."""
+    def material_change(self, reason: str) -> None:
+        """Ouvre une nouvelle révision du plan et archive les accords et documents de l'ancienne.
+
+        Les accords et textes restent attachés à leur ancienne version, jamais réutilisés.
+
+        Args:
+            reason: Motif de la modification, conservé avec l'accord archivé.
+        """
         revision = self.event_data["workflow"]["revision"]
         approval = self.event_data["workflow"]["plan_approval"]
         if approval:
@@ -1090,7 +1373,14 @@ class EventRun:
             else:
                 self.event_data["tasks"]["documents"] = {"status": "skipped", "reason": "Nouvelle rédaction à demander après modification du plan."}
 
-    def invalidate(self, task, reason, *, remove=False):
+    def invalidate(self, task: str, reason: str, *, remove: bool = False) -> None:
+        """Archive le résultat d'une tâche puis la remet en attente ou la retire.
+
+        Args:
+            task: Tâche à invalider.
+            reason: Motif conservé dans l'archive et dans l'erreur de la tâche.
+            remove: True pour retirer la tâche au lieu de la remettre en attente.
+        """
         field = {"provider": "providers", "documents": "documents"}.get(task, task)
         previous = self.event_data["results"][field]
         if previous and task != "documents":
@@ -1103,8 +1393,15 @@ class EventRun:
         else:
             self.event_data["tasks"][task] = {"status": "pending", "error": reason}
 
-    def recheck_choices(self, selected_task=None):
-        """Réévaluer les contraintes explicites et chiffrées, sans nouveau choix Python."""
+    def recheck_choices(self, selected_task: str | None = None) -> list[str]:
+        """Réévalue les sélections selon les contraintes explicites et chiffrées, sans nouveau choix Python.
+
+        Args:
+            selected_task: Catégorie dont la sélection vient d'être validée et n'est pas revérifiée.
+
+        Returns:
+            Catégories invalidées.
+        """
         invalidated = []
         for category in CATALOGS:
             if category == selected_task:
@@ -1127,8 +1424,23 @@ class EventRun:
                 invalidated.append(category)
         return invalidated
 
-    def revise_event(self, requirements=None, replace=None, remove=None, unset=None):
-        """Appliquer une modification explicite du Supervisor ; transaction locale et contrôles existants."""
+    def revise_event(self, requirements: dict[str, Any] | None = None, replace: list[str] | None = None,
+                     remove: list[str] | None = None, unset: list[str] | None = None) -> dict[str, Any]:
+        """Applique une modification explicite du Supervisor, en transaction locale et avec les contrôles.
+
+        Args:
+            requirements: Exigences à modifier ; une valeur None retire l'exigence.
+            replace: Tâches dont une nouvelle proposition est demandée.
+            remove: Prestations à supprimer (venue, catering, provider, documents).
+            unset: Exigences à retirer.
+
+        Returns:
+            {"status": "unchanged"} ou {"status": "updated"} avec la révision, les tâches invalidées et les tâches.
+
+        Raises:
+            ValueError: Si la modification est inconnue, contradictoire ou invalide (état restauré).
+            TaskImpossible: Si la date ou le planning imposé est passé (état restauré).
+        """
         requirements = business_requirements({} if requirements is None else requirements)
         replace, remove, unset = ([] if value is None else value for value in (replace, remove, unset))
         if isinstance(unset, list):
@@ -1247,7 +1559,15 @@ class EventRun:
             raise
 
     @staticmethod
-    def explicit_document_request(text):
+    def explicit_document_request(text: str) -> bool:
+        """Indique si le texte demande explicitement de rédiger un email, un document ou une synthèse.
+
+        Args:
+            text: Message de l'utilisateur.
+
+        Returns:
+            True pour une demande de rédaction non niée, False sinon.
+        """
         wording = tools._normalize(text)
         noun = r"(?:e ?)?mails?|courriels?|documents?|rapports?|syntheses?"
         if re.search(r"\b(?:sans|pas de|pas d'|aucun)\s*(?:" + noun + r")\b", wording):
@@ -1256,12 +1576,17 @@ class EventRun:
             return False
         return bool(re.search(r"\b(?:gener\w*|redig\w*|ecri\w*|prepar\w*|faire|fais|cree\w*)\b.{0,100}\b(?:" + noun + r")\b", wording))
 
-    def document_kind(self):
+    def document_kind(self) -> str:
+        """Renvoie le type de document attendu (email ou synthesis), synthèse par défaut."""
         document = self.event_data["tasks"].get("documents", {}).get("document", {})
         return document.get("kind", self.event_data["requirements"].get("document_kind", "synthesis"))
 
-    def register_document_request(self):
-        """Une action de rédaction vit dans sa tâche, sans modifier le plan métier."""
+    def register_document_request(self) -> bool:
+        """Enregistre une demande de rédaction du tour dans sa tâche, sans modifier le plan métier.
+
+        Returns:
+            True si une demande a été enregistrée, False sans demande explicite ou pendant une attente.
+        """
         if not self.explicit_document_request(self.turn_request) or self.event_data["workflow"]["pending_input"]:
             return False
         self.event_data["tasks"]["documents"] = {
@@ -1274,7 +1599,15 @@ class EventRun:
             self.event_data["workflow"]["plan_approval"] = None
         return True
 
-    def describe_document(self, request):
+    def describe_document(self, request: str) -> dict[str, Any]:
+        """Déduit d'une demande le type, le destinataire et l'objet du document à rédiger.
+
+        Args:
+            request: Demande de rédaction de l'utilisateur.
+
+        Returns:
+            Description {kind, recipient, purpose, request} ; recipient vaut None s'il est ambigu.
+        """
         text = tools._normalize(request)
         kind = "email" if re.search(r"\b(?:(?:e ?)?mails?|courriels?)\b", text) else "synthesis"
         patterns = {"catering": r"traiteurs?", "venue": r"salles?", "provider": r"prestataires?", "guests": r"invites?|participants?|convives?"}
@@ -1290,12 +1623,21 @@ class EventRun:
                    else "invitation" if recipient == "guests" else "quote" if kind == "email" else "synthesis")
         return {"kind": kind, "recipient": recipient, "purpose": purpose, "request": request}
 
-    def clarify_document(self, question):
+    def clarify_document(self, question: str) -> dict[str, Any]:
+        """Pose une question sur le document demandé et marque l'attente comme liée au document.
+
+        Args:
+            question: Question à poser à l'utilisateur.
+
+        Returns:
+            Issue de clarify (statut d'attente).
+        """
         result = self.clarify(question)
         self.event_data["workflow"]["pending_input"]["document"] = True
         return result
 
-    def document_requested(self):
+    def document_requested(self) -> bool:
+        """Indique si un document est demandé par le tour courant ou reste attendu de la conversation."""
         if self.explicit_document_request(self.turn_request):
             return True
         current = tools._normalize(self.turn_request)
@@ -1307,8 +1649,20 @@ class EventRun:
         return bool(self.event_data["requirements"].get("document_kind") or
                     self.explicit_document_request(self.event_data["workflow"]["request"]))
 
-    def supervisor_requirements(self, requirements, *, category=None):
-        """Ne pas promouvoir les objets techniques ou les valeurs d'exemple du modèle en exigences."""
+    def supervisor_requirements(self, requirements: dict[str, Any] | None, *,
+                                category: str | None = None) -> dict[str, Any] | None:
+        """Filtre les exigences du Supervisor sans promouvoir objets techniques ni valeurs d'exemple.
+
+        Args:
+            requirements: Exigences proposées par le Supervisor.
+            category: Catégorie de la délégation ; None pour une délégation sans catégorie.
+
+        Returns:
+            Exigences retenues (seulement les nouvelles, attestées par la demande), ou None si aucune fournie.
+
+        Raises:
+            ValueError: Si requirements n'est pas un objet ou contient un champ inconnu.
+        """
         if requirements is None:
             return None
         if not isinstance(requirements, dict):
@@ -1345,7 +1699,9 @@ class EventRun:
             for key in ("space_type",):
                 if key in legacy_venue:
                     requirements.setdefault(key, legacy_venue[key])
-        def is_preference(pattern):
+
+        def is_preference(pattern: str) -> bool:
+            """Indique si toutes les mentions du motif sont formulées comme préférence, pas comme exigence."""
             clauses = [clause for clause in re.split(r"[.,;!?\n]", text) if re.search(pattern, clause)]
             return bool(clauses) and all(re.search(r"\b(?:prefer\w*|idealement|si possible)\b", clause)
                                          and not re.search(r"\b(?:obligatoire\w*|imperativement|exige\w*)\b", clause)
@@ -1408,8 +1764,19 @@ class EventRun:
             cleaned[key] = value
         return cleaned
 
-    def requested_catering_filters(self, filters, *, verify_source=False):
-        """Ne pas transformer un afterwork ou une préférence de repas en formule imposée."""
+    def requested_catering_filters(self, filters: dict[str, Any], *,
+                                   verify_source: bool = False) -> dict[str, Any]:
+        """Retire les filtres traiteur non demandés explicitement par l'utilisateur.
+
+        Un afterwork ou une préférence de repas ne devient pas une formule imposée.
+
+        Args:
+            filters: Filtres traiteur proposés.
+            verify_source: True pour vérifier aussi les filtres déjà enregistrés contre la demande.
+
+        Returns:
+            Copie des filtres sans type de service ni repas complet non attestés par la demande.
+        """
         filters = deepcopy(filters)
         text = tools._normalize(" ".join([self.event_data["workflow"]["request"], *self.user_requests]))
         known = {} if verify_source else self.event_data["requirements"].get("catering_constraints", {})
@@ -1422,8 +1789,12 @@ class EventRun:
                 filters.pop("full_meal")
         return filters
 
-    def failed_contexts(self):
-        """Photographier les entrées utiles des seuls échecs susceptibles d'être réouverts."""
+    def failed_contexts(self) -> dict[str, dict[str, Any]]:
+        """Photographie les entrées utiles des seuls échecs susceptibles d'être réouverts.
+
+        Returns:
+            Contexte pertinent de chaque tâche en échec, indexé par tâche.
+        """
         contexts = {}
         for task, outcome in self.event_data["tasks"].items():
             if task not in TASKS or outcome["status"] not in ("error", "no_match", "invalid_filters", "blocked", "limit"):
@@ -1444,7 +1815,18 @@ class EventRun:
             contexts[task] = deepcopy(context)
         return contexts
 
-    def reopen_changed_failures(self, before, *, reset_attempts=True):
+    def reopen_changed_failures(self, before: dict[str, dict[str, Any]], *,
+                                reset_attempts: bool = True) -> list[str]:
+        """Rouvre les échecs dont le contexte utile a changé depuis la photographie fournie.
+
+        Args:
+            before: Contextes d'échec photographiés avec failed_contexts().
+            reset_attempts: True pour invalider la tâche (compteur remis à zéro), False pour la rendre
+                seulement relançable dans la limite des deux essais du tour.
+
+        Returns:
+            Tâches réouvertes.
+        """
         reopened = []
         for task, context in self.failed_contexts().items():
             if task in before and context != before[task]:
@@ -1456,7 +1838,15 @@ class EventRun:
                 reopened.append(task)
         return reopened
 
-    def selection_details(self, category):
+    def selection_details(self, category: str) -> dict[str, Any] | None:
+        """Renvoie les détails présentables de la sélection d'une catégorie, offre retenue comprise.
+
+        Args:
+            category: Catégorie de catalogue (venue, catering ou provider).
+
+        Returns:
+            Détails de la fiche sélectionnée, ou None sans sélection.
+        """
         row = self.selected_row(category)
         if not row:
             return None
@@ -1472,23 +1862,30 @@ class EventRun:
                 details["options_alimentaires"] = row["options_alimentaires"]
         return details
 
-    def settled(self):
+    def settled(self) -> bool:
+        """Indique si au moins une tâche existe et qu'aucune n'est encore en attente."""
         tasks = self.event_data["tasks"]
         return bool(tasks) and all(value["status"] not in PENDING for value in tasks.values())
 
-    def complete(self):
+    def complete(self) -> bool:
+        """Indique si le tour peut s'arrêter : attente humaine, plan refusé ou tâches annoncées réglées."""
         if self.interactive:
             return bool(self.event_data["workflow"]["pending_input"]) or (self.scope_declared and self.settled())
         # Sans liste annoncée, le Supervisor reste libre de déléguer une autre tâche.
         return self.plan_refused() or ((self.scope_declared or self.event_data["workflow"]["plan_approval"] is not None)
                                        and self.settled())
 
-    def plan_refused(self):
+    def plan_refused(self) -> bool:
+        """Indique si l'utilisateur a refusé le plan global courant."""
         approval = self.event_data["workflow"]["plan_approval"]
         return approval is not None and approval["approved"] is False
 
-    def approve_plan(self):
-        """Présenter le bilan Python avant Writer ; l'accord porte sur ce plan précis."""
+    def approve_plan(self) -> bool | None:
+        """Présente le bilan Python avant Writer et demande l'accord, qui porte sur ce plan précis.
+
+        Returns:
+            True ou False selon la réponse, ou None si la validation est attendue au prochain message.
+        """
         plan = deepcopy(compact_plan(self.event_data, self.event_data["workflow"]["revision"]))
         previous = self.event_data["workflow"]["plan_approval"]
         if previous and previous["plan"] == plan:
@@ -1505,20 +1902,30 @@ class EventRun:
         self.event_data["workflow"]["plan_approval"] = {"content": content, "plan": plan, "approved": approved}
         return approved
 
-    def validate_final(self, text):
+    def validate_final(self, text: str) -> None:
+        """Valide la réponse finale du Supervisor ou la mémorise comme réponse directe sans action.
+
+        Args:
+            text: Réponse finale du Supervisor.
+
+        Raises:
+            ValueError: Si des tâches restent incomplètes.
+        """
         if self.interactive and not self.turn_actions:
             self.direct_reply = text
             return
         if not self.settled():
             raise ValueError("Aucun résultat ou tâches encore incomplètes : poursuivez les délégations utiles.")
 
-    def successful(self):
+    def successful(self) -> bool:
+        """Indique si le tour a abouti : tâches réglées, au moins un succès et aucun échec."""
         if self.interactive and self.turn_actions and not self.event_data["tasks"]:
             return True
         return self.settled() and any(value["status"] == "success" for value in self.event_data["tasks"].values()) and all(
             value["status"] in ("success", "skipped") for value in self.event_data["tasks"].values())
 
-    def costs(self):
+    def costs(self) -> dict[str, Any]:
+        """Calcule les coûts TTC connus des sélections, la caution, les manques et les allocations."""
         req, known, details, missing = self.event_data["requirements"], {}, {}, []
         deposit = 0
         for category in CATALOGS:
@@ -1551,7 +1958,15 @@ class EventRun:
                                 if req.get("budget_total") is not None and self.event_data["results"]["budget"] else None),
                 "warning": "Simulation académique : tous les prix sont TTC, sans supplément."}
 
-    def summary(self, reason):
+    def summary(self, reason: str) -> str:
+        """Rédige le bilan textuel de l'événement : décisions, coûts, météo, points non résolus et documents.
+
+        Args:
+            reason: Motif affiché quand le résultat n'est que partiel.
+
+        Returns:
+            Bilan multiligne présentable à l'utilisateur.
+        """
         lines = ["Résultat " + ("consolidé." if self.successful() else "partiel. " + reason)]
         approval = self.event_data["workflow"]["plan_approval"]
         if approval:
@@ -1606,14 +2021,33 @@ class EventRun:
         lines.append("Disponibilités non vérifiées ; aucune réservation confirmée. Aucun email envoyé.")
         return "\n".join(lines)
 
-    def turn_summary(self, reason):
+    def turn_summary(self, reason: str) -> str:
+        """Renvoie la réponse du tour : question en attente, réponse directe ou bilan.
+
+        Args:
+            reason: Motif affiché dans le bilan si le résultat est partiel.
+
+        Returns:
+            Texte à afficher à l'utilisateur.
+        """
         if self.event_data["workflow"]["pending_input"]:
             return self.event_data["workflow"]["pending_input"]["content"]
         if self.direct_reply is not None and not self.turn_actions:
             return self.direct_reply
         return self.summary(reason)
 
-    def clarify(self, question):
+    def clarify(self, question: str) -> dict[str, Any]:
+        """Enregistre une question de clarification à poser à l'utilisateur au prochain message.
+
+        Args:
+            question: Question à poser.
+
+        Returns:
+            Statut d'attente, avec un motif si une réponse était déjà attendue.
+
+        Raises:
+            ValueError: Si la question est vide.
+        """
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Une question non vide est attendue.")
         if self.event_data["workflow"]["pending_input"]:
@@ -1621,8 +2055,20 @@ class EventRun:
         self.event_data["workflow"]["pending_input"] = {"kind": "clarification", "content": trace.clean_text(question)}
         return {"status": "waiting"}
 
-    def resolve_pending(self, text):
-        """Oui/non valide des données exactes, sans modèle ; les autres messages restent au Supervisor."""
+    def resolve_pending(self, text: str) -> bool:
+        """Résout la question ou validation en attente avec la réponse de l'utilisateur.
+
+        Oui/non valide des données exactes, sans modèle ; les autres messages restent au Supervisor.
+
+        Args:
+            text: Message de l'utilisateur.
+
+        Returns:
+            True si la réponse a été traitée par Python, False si elle revient au Supervisor.
+
+        Raises:
+            ValueError: Si la validation appartient à une ancienne version du plan.
+        """
         pending = self.event_data["workflow"]["pending_input"]
         if not pending:
             return False
@@ -1663,8 +2109,17 @@ class EventRun:
                 self.record("documents", {"status": "refused", "error": "Plan global refusé ; aucun email généré ni envoyé."})
         return True
 
-    def conversation_context(self, messages):
-        """État courant, sans réinjecter les bilans, brouillons ou historiques ReAct."""
+    def conversation_context(self, messages: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """Construit le contexte du Supervisor à partir de l'état courant.
+
+        Les bilans, brouillons et historiques ReAct ne sont jamais réinjectés.
+
+        Args:
+            messages: Historique de la conversation (non réinjecté).
+
+        Returns:
+            Contexte JSON-sérialisable du tour (exigences, décisions, coûts, tâches, attente…).
+        """
         approval = self.event_data["workflow"]["plan_approval"]
         pending = self.event_data["workflow"]["pending_input"]
         costs = self.costs()

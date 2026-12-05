@@ -1,10 +1,16 @@
-"""Vues destinées aux agents ; les recherches publiques gardent leur contrat brut."""
+"""Recherches compactes destinées aux agents ; les recherches publiques de tools gardent leur contrat brut.
 
+Fournit la normalisation des arguments des agents, les contraintes objectives (horaires, fin de musique),
+la projection des fiches et search_candidates, qui renvoie des diagnostics explicites sans repli complet.
+"""
+
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal
 import math
 import re
+from typing import Any
 
 from . import tools
 from ..finance import fits_budget
@@ -17,8 +23,19 @@ CATALOGS = {
 }
 
 
-def normalize_arguments(values, properties):
-    """Conversions non ambiguës à l'entrée des agents ; outils publics inchangés."""
+def normalize_arguments(values: Any, properties: dict[str, Any]) -> Any:
+    """Applique les conversions non ambiguës aux arguments des agents ; les outils publics restent inchangés.
+
+    Convertit notamment les nombres écrits en texte, les booléens « oui »/« non », un identifiant seul
+    en liste, les niveaux techniques et la casse des valeurs énumérées.
+
+    Args:
+        values: Arguments fournis par l'agent ; renvoyés tels quels s'ils ne forment pas un dictionnaire.
+        properties: Propriétés du schéma de l'outil (type, enum) qui guident les conversions.
+
+    Returns:
+        Copie des arguments convertis, ou values inchangé s'il ne s'agit pas d'un dictionnaire.
+    """
     if not isinstance(values, dict):
         return values
     normalized = deepcopy(values)
@@ -48,7 +65,16 @@ def normalize_arguments(values, properties):
     return normalized
 
 
-def event_type_error(event_type, request):
+def event_type_error(event_type: object, request: str) -> str | None:
+    """Détecte un type d'événement incohérent avec la demande (soirée musicale prise pour un concert).
+
+    Args:
+        event_type: Type d'événement choisi par l'agent ; ignoré s'il n'est pas un texte.
+        request: Demande de l'utilisateur.
+
+    Returns:
+        Message d'erreur à renvoyer à l'agent, ou None si le type est acceptable.
+    """
     if not isinstance(event_type, str):
         return None
     category, wording = tools._normalize(event_type), tools._normalize(request)
@@ -61,12 +87,24 @@ def event_type_error(event_type, request):
     return None
 
 
-def load_catalogs():
+def load_catalogs() -> dict[str, list[dict[str, Any]] | dict[str, str]]:
+    """Lit les trois catalogues (venue, catering, provider) ; un catalogue illisible donne un dictionnaire d'erreur."""
     return {category: tools._read_catalog(filename, key)
             for category, (filename, key, _, _) in CATALOGS.items()}
 
 
-def check_schedule(planning):
+def check_schedule(planning: object) -> tuple[datetime, datetime]:
+    """Vérifie le planning de l'événement et renvoie ses horaires de début et de fin.
+
+    Args:
+        planning: Dictionnaire contenant uniquement start et end au format YYYY-MM-DDTHH:MM.
+
+    Returns:
+        Début et fin de l'événement, en heure locale.
+
+    Raises:
+        ValueError: Si le format est invalide ou si la fin n'est pas postérieure au début.
+    """
     if not isinstance(planning, dict) or set(planning) != {"start", "end"}:
         raise ValueError("Planning attendu : start et end uniquement.")
     # Horaires locaux explicites : ne pas mélanger dates seules et fuseaux implicites.
@@ -79,8 +117,19 @@ def check_schedule(planning):
     return start, end
 
 
-def compatible(category, row, context):
-    """Contraintes objectives qui ne figurent pas dans les filtres publics."""
+def compatible(category: str, row: dict[str, Any], context: dict[str, Any]) -> bool:
+    """Vérifie les contraintes objectives qui ne figurent pas dans les filtres publics.
+
+    Pour une salle, l'heure de fin de musique doit couvrir la fin de l'événement ou de la musique.
+
+    Args:
+        category: Catégorie de la fiche (venue, catering ou provider).
+        row: Fiche du catalogue.
+        context: Contexte de l'événement (planning, music_end, music_required).
+
+    Returns:
+        True si la fiche respecte ces contraintes.
+    """
     planning = context.get("planning")
     if category == "venue" and planning:
         start, end = check_schedule(planning)
@@ -100,8 +149,16 @@ def compatible(category, row, context):
     return True
 
 
-def project(category, row):
-    """Garder prix, offres, critères qualitatifs et contraintes ; supprimer le superflu."""
+def project(category: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Réduit une fiche aux prix, offres, critères qualitatifs et contraintes, sans le superflu.
+
+    Args:
+        category: Catégorie de la fiche (venue, catering ou provider).
+        row: Fiche du catalogue.
+
+    Returns:
+        Copie de la fiche limitée aux champs utiles à la catégorie.
+    """
     fields = {
         "venue": ("id", "nom", "lieux", "type_espace", "capacite", "prix",
                   "types_evenements_adaptes", "equipements", "heure_fin_musique"),
@@ -112,8 +169,26 @@ def project(category, row):
     return result
 
 
-def search_candidates(category, filters=None, *, catalogs=None, context=None, accept=None):
-    """Aucun repli complet : diagnostics explicites et offres compatibles uniquement."""
+def search_candidates(category: str, filters: dict[str, Any] | None = None, *,
+                      catalogs: dict[str, list[dict[str, Any]] | dict[str, str]] | None = None,
+                      context: dict[str, Any] | None = None,
+                      accept: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
+    """Recherche les candidats compatibles, sans repli complet, avec un diagnostic explicite.
+
+    Seules les offres (formules, kits) compatibles sont conservées ; les services sont centrés sur la
+    commune de la salle retenue et au plus 10 candidats sont affichés.
+
+    Args:
+        category: Catégorie recherchée (venue, catering ou provider).
+        filters: Filtres fournis par l'agent, normalisés puis validés selon le schéma public.
+        catalogs: Catalogues déjà chargés ; lus depuis le disque si None.
+        context: Contexte de l'événement (salle retenue, demande, planning, portée géographique…).
+        accept: Prédicat supplémentaire qu'une fiche doit respecter.
+
+    Returns:
+        Résultat avec status (matched, no_match, invalid_filters ou error), les candidats affichés et,
+        selon le cas, le total, les filtres retenus, la recherche géographique et le message d'erreur.
+    """
     filename, key, schema, matches = CATALOGS[category]
     rows = catalogs[category] if catalogs is not None else tools._read_catalog(filename, key)
     if isinstance(rows, dict):
@@ -173,9 +248,17 @@ def search_candidates(category, filters=None, *, catalogs=None, context=None, ac
         return {"status": "error", "error": f"Recherche impossible : {error}", "candidates": []}
 
 
-def compact_tool(category):
-    """Outil autonome des spécialistes ; l'orchestrateur ajoute ses contraintes verrouillées."""
-    def search(**filters):
+def compact_tool(category: str) -> tuple[Callable[..., dict[str, Any]], dict[str, Any]]:
+    """Construit l'outil de recherche autonome des spécialistes ; l'orchestrateur ajoute ses contraintes verrouillées.
+
+    Args:
+        category: Catégorie recherchée (venue, catering ou provider).
+
+    Returns:
+        La fonction de recherche et son schéma d'outil, dont la description annonce le format compact.
+    """
+    def search(**filters: Any) -> dict[str, Any]:
+        """Lance search_candidates pour la catégorie de l'outil avec les filtres de l'agent."""
         return search_candidates(category, filters)
 
     schema = deepcopy(CATALOGS[category][2])

@@ -1,8 +1,14 @@
-"""Interface Streamlit : AppTest sans navigateur, LLM simulés, réseau bloqué (conftest)."""
+"""Teste l'interface Streamlit avec AppTest, sans navigateur, LLM simulés et réseau bloqué (conftest).
+
+Couvre les fonctions de présentation de `view.streamlit_view`, les scénarios de conversation
+(nouvelle, reprise, validations, erreurs), le renommage, la suppression et le verrouillage optimiste.
+"""
+
 import json
 import socket
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -22,11 +28,16 @@ APP = str(Path(__file__).resolve().parents[1] / "streamlit_app.py")
 class FakeOrchestrator:
     """Substitut du Supervisor : émet de vraies traces et renvoie un état choisi par le test."""
 
-    def __init__(self, response="Voici le résultat", *, status="success", event_data=None, actions=(), error=None):
+    def __init__(self, response: str = "Voici le résultat", *, status: str = "success",
+                 event_data: dict[str, Any] | None = None, actions: tuple[str, ...] | list[str] = (),
+                 error: Exception | None = None) -> None:
+        """Mémorise la réponse, le statut, l'état, les actions à tracer et l'erreur éventuelle à lever."""
         self.response, self.last_status, self.actions, self.error = response, status, actions, error
         self.event_data, self.event_details, self.calls = event_data or {}, {}, []
 
-    def run(self, request, *, event_data=None, messages=None, interactive=False):
+    def run(self, request: str, *, event_data: dict[str, Any] | None = None,
+            messages: list[dict[str, Any]] | None = None, interactive: bool = False) -> str:
+        """Enregistre l'appel, émet les traces prévues puis renvoie la réponse ou lève l'erreur."""
         self.calls.append({"request": request, "event_data": event_data, "messages": messages, "interactive": interactive})
         trace.tracer("Supervisor", "DEMANDE", "contexte")
         for action in self.actions:
@@ -38,12 +49,16 @@ class FakeOrchestrator:
 
 
 @pytest.fixture(autouse=True)
-def loopback_only(monkeypatch):
-    """La boucle asyncio de Streamlit crée une paire de sockets locale sous Windows ;
-    toute autre connexion reste refusée par `no_network`."""
+def loopback_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Autorise les seules connexions locales nécessaires à Streamlit.
+
+    La boucle asyncio de Streamlit crée une paire de sockets locale sous Windows ;
+    toute autre connexion reste refusée par `no_network`.
+    """
     blocked = socket.socket.connect
 
-    def connect(self, address, *args, **kwargs):
+    def connect(self: socket.socket, address: Any, *args: Any, **kwargs: Any) -> Any:
+        """Laisse passer les connexions vers 127.0.0.1 ou ::1 et délègue les autres au blocage existant."""
         if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
             return socket._socket.socket.connect(self, address)
         return blocked(self, address, *args, **kwargs)
@@ -52,8 +67,8 @@ def loopback_only(monkeypatch):
 
 
 @pytest.fixture
-def ui(monkeypatch, tmp_path):
-    """Application de test ; `factory` compte chaque création d'orchestrateur (donc chaque tour LLM)."""
+def ui(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
+    """Prépare l'application de test ; `factory` compte chaque création d'orchestrateur (chaque tour LLM)."""
     monkeypatch.setattr(trace.console, "print", Mock())
     holder = SimpleNamespace(orchestrator=FakeOrchestrator())
     factory = Mock(side_effect=lambda **kwargs: holder.orchestrator)
@@ -64,13 +79,14 @@ def ui(monkeypatch, tmp_path):
     return SimpleNamespace(app=app, factory=factory, holder=holder, directory=tmp_path)
 
 
-def send(app, text):
+def send(app: AppTest, text: str) -> AppTest:
+    """Saisit un message dans la zone de saisie, relance le script et renvoie l'application."""
     app.chat_input(key="chat_text").set_value(text).run()
     return app
 
 
-def chat_texts(app):
-    """Conversation principale (vous / Supervisor), sans les bulles des agents du fil replié."""
+def chat_texts(app: AppTest) -> list[tuple[str, str]]:
+    """Renvoie la conversation principale (vous / Supervisor), sans les bulles des agents du fil replié."""
     texts = []
     for message in app.chat_message:
         if message.name not in ("user", "assistant"):
@@ -80,8 +96,8 @@ def chat_texts(app):
     return texts
 
 
-def agent_timeline(app):
-    """Fil des agents : (agent, actions) ; une bulle = un seul bloc Markdown (nom puis actions)."""
+def agent_timeline(app: AppTest) -> list[tuple[str, list[str]]]:
+    """Renvoie le fil des agents : (agent, actions) ; une bulle = un seul bloc Markdown (nom puis actions)."""
     timeline = []
     for message in app.chat_message:
         if message.name in ("user", "assistant"):
@@ -91,25 +107,30 @@ def agent_timeline(app):
     return timeline
 
 
-def saved(directory):
+def saved(directory: Path) -> list[dict[str, Any]]:
+    """Renvoie les résumés des conversations enregistrées dans le dossier."""
     return dao.list_conversations(directory)["conversations"]
 
 
-def call(name, **args):
+def call(name: str, **args: Any) -> SimpleNamespace:
+    """Construit un faux appel d'outil au format du client LLM."""
     return SimpleNamespace(id=name, function=SimpleNamespace(name=name, arguments=json.dumps(args)))
 
 
-def tool_response(*calls):
+def tool_response(*calls: SimpleNamespace) -> SimpleNamespace:
+    """Construit une fausse réponse LLM qui ne contient que des appels d'outils."""
     return SimpleNamespace(content=None, tool_calls=list(calls))
 
 
-def text_response(text):
+def text_response(text: str) -> SimpleNamespace:
+    """Construit une fausse réponse LLM textuelle, sans appel d'outil."""
     return SimpleNamespace(content=text, tool_calls=[])
 
 
 # ##### Fonctions de présentation #####
 
-def test_markdown_escapes_backend_text_and_keeps_lines():
+def test_markdown_escapes_backend_text_and_keeps_lines() -> None:
+    """Vérifie que to_markdown neutralise le Markdown, conserve les lignes et met les libellés en gras."""
     rendered = view.to_markdown("Résultat consolidé.\nSalle : *Le Hangar* $10\n  Formule : buffet\n\nCoût : 1 200 €")
     lines = rendered.split("\n")
     assert lines[0] == "**Résultat consolidé.**  "
@@ -119,7 +140,8 @@ def test_markdown_escapes_backend_text_and_keeps_lines():
     assert view.to_markdown("Combien de personnes ?") == "Combien de personnes ?"
 
 
-def test_progress_steps_name_each_agent_from_real_trace_events():
+def test_progress_steps_name_each_agent_from_real_trace_events() -> None:
+    """Vérifie que chaque trace réelle est traduite en étape lisible nommant l'agent, ou ignorée."""
     step = lambda agent, kind, text: view.progress_step({"agent": agent, "type": kind, "texte": text})
     assert step("Supervisor", "DEMANDE", "{}") == ("Supervisor", "analyse la demande")
     assert step("planning agent", "DEMANDE", "x") == ("Planning Agent", "reçoit sa mission")
@@ -134,25 +156,28 @@ def test_progress_steps_name_each_agent_from_real_trace_events():
     assert step("Supervisor", "OBSERV", "{...}") is None and step("Supervisor", "THINk", "...") is None
 
 
-def test_each_agent_has_its_own_color_and_icon():
+def test_each_agent_has_its_own_color_and_icon() -> None:
+    """Vérifie que chaque agent affiché a une couleur et une icône qui lui sont propres."""
     agents = set(view.AGENT_LABELS.values())
     assert set(view.AGENT_COLORS) == set(view.AGENT_ICONS) == agents
     assert len(set(view.AGENT_COLORS.values())) == len(set(view.AGENT_ICONS.values())) == len(agents)
 
 
-def test_steps_are_grouped_by_speaking_agent_and_summarised_in_one_line():
+def test_steps_are_grouped_by_speaking_agent_and_summarised_in_one_line() -> None:
+    """Vérifie que les étapes sont groupées par prise de parole et résumées en une ligne."""
     steps = [["Supervisor", "analyse la demande"], ["Supervisor", "délègue au Planning Agent : date et horaires"],
              ["Planning Agent", "reçoit sa mission"], ["Planning Agent", "calcule une date"],
              ["Supervisor", "termine l'orchestration"]]
     assert view.group_steps(steps) == [
-        ("Supervisor", ["analyse la demande", "délègue au Planning Agent : date et horaires"]),
-        ("Planning Agent", ["reçoit sa mission", "calcule une date"]),
-        ("Supervisor", ["termine l'orchestration"])]
+        ("Supervisor", [("analyse la demande", None), ("délègue au Planning Agent : date et horaires", None)]),
+        ("Planning Agent", [("reçoit sa mission", None), ("calcule une date", None)]),
+        ("Supervisor", [("termine l'orchestration", None)])]
     assert view.timeline_label(steps, 11.6, False) == "Organisation terminée en 12 s · 2 agents · 5 étapes"
     assert view.timeline_label(steps[:1], 0.2, True) == "Échec après 1 s · 1 agent · 1 étape"
 
 
-def test_history_is_sorted_by_last_modification():
+def test_history_is_sorted_by_last_modification() -> None:
+    """Vérifie que l'historique est trié par dernière modification d'abord."""
     entries = [{"conversation_id": "a", "updated_at": "2026-11-01T10:00:00+00:00"},
                {"conversation_id": "b", "updated_at": "2026-11-03T10:00:00+00:00"}]
     assert [entry["conversation_id"] for entry in view.sort_entries(entries)] == ["b", "a"]
@@ -160,7 +185,8 @@ def test_history_is_sorted_by_last_modification():
 
 # ##### Scénario A — nouvelle conversation #####
 
-def test_new_conversation_calls_supervisor_saves_and_lists(ui):
+def test_new_conversation_calls_supervisor_saves_and_lists(ui: SimpleNamespace) -> None:
+    """Vérifie qu'une nouvelle conversation appelle le Supervisor, est sauvegardée et listée."""
     app = ui.app
     assert not app.exception and any(block.value == "### Event Planner Agent" for block in app.markdown)
     assert "Aucune conversation" in " ".join(caption.value for caption in app.caption)
@@ -181,7 +207,8 @@ def test_new_conversation_calls_supervisor_saves_and_lists(ui):
 
 # ##### Scénario B — reprise #####
 
-def test_resume_existing_conversation_continues_with_saved_context(ui):
+def test_resume_existing_conversation_continues_with_saved_context(ui: SimpleNamespace) -> None:
+    """Vérifie que la reprise d'une conversation existante repart du contexte sauvegardé."""
     conversation = dao.create_conversation("Une fête à Dinant")
     conversation["messages"].append({"role": "assistant", "content": "Salle : La Citadelle"})
     conversation["status"] = "partial"
@@ -203,7 +230,8 @@ def test_resume_existing_conversation_continues_with_saved_context(ui):
 
 # ##### Scénarios C et D — avec et sans budget #####
 
-def test_budget_steps_and_backend_amounts_are_displayed_verbatim(ui):
+def test_budget_steps_and_backend_amounts_are_displayed_verbatim(ui: SimpleNamespace) -> None:
+    """Vérifie que les étapes budgétaires et les montants du backend sont affichés tels quels."""
     summary = "Résultat consolidé.\nBudget total : 10 000,00 €\nSous-total connu TTC : 7 450,00 €"
     ui.holder.orchestrator = FakeOrchestrator(summary, actions=[
         "budgetary_agent : {'instruction': 'Répartir 10000'}",
@@ -217,7 +245,8 @@ def test_budget_steps_and_backend_amounts_are_displayed_verbatim(ui):
     assert "**Sous-total connu TTC :** 7 450,00 €" in chat_texts(ui.app)[-1][1]
 
 
-def test_without_budget_no_budgetary_step(ui):
+def test_without_budget_no_budgetary_step(ui: SimpleNamespace) -> None:
+    """Vérifie que sans budget, aucune étape du Budgetary Agent n'apparaît."""
     ui.holder.orchestrator = FakeOrchestrator("Résultat consolidé.\nSalle : Le Hangar", actions=[
         "decision_making_agent : {'category': 'venue'}"])
     send(ui.app, "Soirée à Namur, 100 personnes")
@@ -228,15 +257,19 @@ def test_without_budget_no_budgetary_step(ui):
 # ##### Scénarios E et F — vrai Supervisor, LLM simulé #####
 
 @pytest.fixture
-def real_supervisor(ui, monkeypatch):
+def real_supervisor(ui: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Branche le vrai Supervisor avec un LLM qui échoue tant que le test ne le simule pas via `patch`."""
     monkeypatch.setattr(controller, "_create_orchestrator", lambda **kwargs: create_orchestrator())
     seen = []
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=AssertionError("LLM non simulé")))
     return SimpleNamespace(seen=seen, patch=lambda function: monkeypatch.setattr(agent_module, "chat", function))
 
 
-def test_clarification_is_shown_answered_and_resumed(ui, real_supervisor):
-    def simulated(messages, agent=None, **kwargs):
+def test_clarification_is_shown_answered_and_resumed(ui: SimpleNamespace, real_supervisor: SimpleNamespace) -> None:
+    """Vérifie qu'une question de clarification est affichée, répondue puis reprise sans recommencer."""
+
+    def simulated(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule le LLM : pose une question au premier appel, puis répond par un texte."""
         real_supervisor.seen.append(messages[-1]["content"] if messages else "")
         if len(real_supervisor.seen) == 1:
             return tool_response(call("clarify", question="Combien de personnes participeront ?"))
@@ -258,7 +291,8 @@ def test_clarification_is_shown_answered_and_resumed(ui, real_supervisor):
 
 
 @pytest.fixture
-def organized_conversation(ui):
+def organized_conversation(ui: SimpleNamespace) -> dict[str, Any]:
+    """Enregistre et ouvre une conversation déjà organisée (salle, traiteur, prestataire, planning)."""
     run = EventRun("Une soirée à Namur", interactive=True)
     run.event_data["requirements"].update(city="Namur", location_scope="city")
     run.event_data["results"].update(
@@ -276,10 +310,13 @@ def organized_conversation(ui):
 
 
 @pytest.mark.parametrize("approved", [True, False])
-def test_writer_plan_and_email_approval_with_buttons(ui, real_supervisor, organized_conversation, approved):
+def test_writer_plan_and_email_approval_with_buttons(ui: SimpleNamespace, real_supervisor: SimpleNamespace,
+                                                     organized_conversation: dict[str, Any], approved: bool) -> None:
+    """Vérifie que plan et brouillon du Writer Agent sont validés ou refusés par boutons, sans appel LLM."""
     draft = "Objet : Devis traiteur\nBonjour,\nPouvez-vous nous envoyer un devis ?"
 
-    def simulated(messages, agent=None, **kwargs):
+    def simulated(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule le LLM : le Supervisor délègue au Writer Agent, qui soumet le brouillon."""
         real_supervisor.seen.append(agent)
         if agent == "Supervisor":
             return tool_response(call("writer_agent", instruction="Rédiger le mail demandé."))
@@ -312,7 +349,8 @@ def test_writer_plan_and_email_approval_with_buttons(ui, real_supervisor, organi
 
 # ##### Scénario G — navigation et reruns #####
 
-def test_navigation_and_reruns_trigger_no_llm_call_nor_duplicate(ui):
+def test_navigation_and_reruns_trigger_no_llm_call_nor_duplicate(ui: SimpleNamespace) -> None:
+    """Vérifie que la navigation et les reruns ne déclenchent ni appel LLM ni doublon ni écriture."""
     app = ui.app
     send(app, "Première soirée")
     app.button(key="new_conversation").click().run()
@@ -330,7 +368,8 @@ def test_navigation_and_reruns_trigger_no_llm_call_nor_duplicate(ui):
     assert {path.name: path.stat().st_mtime_ns for path in ui.directory.iterdir()} == files
 
 
-def test_reload_restores_active_conversation_from_url_without_running(ui):
+def test_reload_restores_active_conversation_from_url_without_running(ui: SimpleNamespace) -> None:
+    """Vérifie qu'un rechargement rouvre la conversation de l'URL sans relancer d'exécution."""
     send(ui.app, "Une soirée")
     cid = saved(ui.directory)[0]["conversation_id"]
     fresh = AppTest.from_file(APP, default_timeout=30)
@@ -341,7 +380,8 @@ def test_reload_restores_active_conversation_from_url_without_running(ui):
     assert ui.factory.call_count == 1
 
 
-def test_pending_validation_is_not_repeated_after_navigation(ui):
+def test_pending_validation_is_not_repeated_after_navigation(ui: SimpleNamespace) -> None:
+    """Vérifie que la validation en attente reste proposée une seule fois après navigation."""
     pending = {"workflow": {"pending_input": {"kind": "plan_approval", "content": "Plan à approuver ?", "revision": 0}}}
     ui.holder.orchestrator = FakeOrchestrator("Plan à approuver ?", status="waiting", event_data=pending)
     send(ui.app, "Organise et écris un mail")
@@ -357,7 +397,9 @@ def test_pending_validation_is_not_repeated_after_navigation(ui):
 
 @pytest.mark.parametrize("orchestrator", [FakeOrchestrator(error=RuntimeError("clé secrète sk-123")),
                                           FakeOrchestrator(response="")])
-def test_llm_error_or_invalid_output_is_readable_and_recoverable(ui, orchestrator):
+def test_llm_error_or_invalid_output_is_readable_and_recoverable(ui: SimpleNamespace,
+                                                                 orchestrator: FakeOrchestrator) -> None:
+    """Vérifie qu'une erreur LLM ou une sortie vide est affichée lisiblement, sans secret, et récupérable."""
     ui.holder.orchestrator = orchestrator
     send(ui.app, "Une soirée")
     assert not ui.app.exception
@@ -372,11 +414,13 @@ def test_llm_error_or_invalid_output_is_readable_and_recoverable(ui, orchestrato
     assert saved(ui.directory)[0]["status"] == "completed"
 
 
-def test_storage_error_is_shown_and_chat_stays_usable(ui, monkeypatch):
+def test_storage_error_is_shown_and_chat_stays_usable(ui: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une erreur d'écriture est affichée et que le chat reste utilisable."""
     real_save = controller.save_conversation
     calls = []
 
-    def failing(conversation, directory=None):
+    def failing(conversation: dict[str, Any], directory: Path | str | None = None) -> Path:
+        """Fait échouer la deuxième sauvegarde et délègue les autres à la vraie fonction."""
         calls.append(1)
         if len(calls) == 2:
             raise dao.ConversationError("Impossible d'écrire la conversation ; vérifiez le dossier et ses permissions.")
@@ -391,7 +435,8 @@ def test_storage_error_is_shown_and_chat_stays_usable(ui, monkeypatch):
 
 # ##### Renommer et supprimer #####
 
-def test_dao_rename_and_delete(tmp_path):
+def test_dao_rename_and_delete(tmp_path: Path) -> None:
+    """Vérifie que le DAO renomme et supprime une conversation et refuse les cas invalides."""
     conversation = dao.create_conversation("Ancien titre")
     conversation["messages"].append({"role": "assistant", "content": "Réponse"})
     dao.save_conversation(conversation, tmp_path)
@@ -409,7 +454,8 @@ def test_dao_rename_and_delete(tmp_path):
         dao.delete_conversation("../main", tmp_path)
 
 
-def test_menu_renames_active_conversation_without_llm_call(ui):
+def test_menu_renames_active_conversation_without_llm_call(ui: SimpleNamespace) -> None:
+    """Vérifie que le menu renomme la conversation active sans appel LLM."""
     send(ui.app, "Une soirée")
     cid = saved(ui.directory)[0]["conversation_id"]
     app = ui.app
@@ -422,7 +468,8 @@ def test_menu_renames_active_conversation_without_llm_call(ui):
     assert ui.factory.call_count == 1
 
 
-def test_menu_deletes_only_after_confirmation(ui):
+def test_menu_deletes_only_after_confirmation(ui: SimpleNamespace) -> None:
+    """Vérifie que le menu ne supprime une conversation qu'après confirmation."""
     send(ui.app, "Première")
     ui.app.button(key="new_conversation").click().run()
     send(ui.app, "Deuxième")
@@ -441,7 +488,8 @@ def test_menu_deletes_only_after_confirmation(ui):
 
 # ##### Nouvelle conversation : accueil centré #####
 
-def test_new_conversation_shows_banner_title_examples_and_centered_input(ui):
+def test_new_conversation_shows_banner_title_examples_and_centered_input(ui: SimpleNamespace) -> None:
+    """Vérifie que l'accueil affiche bannière, logo, titre, exemples et saisie centrée."""
     app = ui.app
     assert view.BANNER.exists() and len(app.sidebar.image) == 1
     assert len(app.main.image) == 1  # logo rond au-dessus du titre
@@ -452,7 +500,8 @@ def test_new_conversation_shows_banner_title_examples_and_centered_input(ui):
     assert ui.factory.call_count == 0
 
 
-def test_clicking_an_example_sends_it_as_first_message(ui):
+def test_clicking_an_example_sends_it_as_first_message(ui: SimpleNamespace) -> None:
+    """Vérifie qu'un clic sur un exemple l'envoie comme premier message."""
     label, request = next(iter(view.EXAMPLES.items()))
     app = ui.app
     app.pills(key="examples").set_value(label).run()
@@ -465,7 +514,8 @@ def test_clicking_an_example_sends_it_as_first_message(ui):
 
 # ##### Logo de l'orchestrateur #####
 
-def test_round_logo_is_the_orchestrator_avatar_and_other_agents_keep_their_icons():
+def test_round_logo_is_the_orchestrator_avatar_and_other_agents_keep_their_icons() -> None:
+    """Vérifie que le logo rond sert d'avatar au Supervisor et que les autres agents gardent leur icône."""
     logo = view.round_logo()
     assert view.LOGO.exists() and logo.size == (256, 256) and logo.mode == "RGBA"
     assert logo.getpixel((0, 0))[3] == 0 and logo.getpixel((128, 6))[3] == 255  # disque, coins transparents
@@ -477,8 +527,8 @@ def test_round_logo_is_the_orchestrator_avatar_and_other_agents_keep_their_icons
 
 # ##### Consommation (tokens et coût sauvegardés par le cœur) #####
 
-def make_usage(demande="1a2b3c4d", cost=0.0031):
-    """Forme sauvegardée par le contrôleur dans messages[i]["usage"] (model.usage.summarize)."""
+def make_usage(demande: str = "1a2b3c4d", cost: float | None = 0.0031) -> dict[str, Any]:
+    """Construit une consommation au format de messages[i]["usage"] (model.usage.summarize)."""
     agents = {"Supervisor": {"calls": 3, "prompt_tokens": 12000, "completion_tokens": 900,
                              "cost": None if cost is None else 0.0021},
               "planning agent": {"calls": 1, "prompt_tokens": 3000, "completion_tokens": 400,
@@ -490,7 +540,8 @@ def make_usage(demande="1a2b3c4d", cost=0.0031):
             "estimate": "Coût indicatif calculé avec les prix configurés, pas une facture."}
 
 
-def test_usage_helpers_read_saved_values_only():
+def test_usage_helpers_read_saved_values_only() -> None:
+    """Vérifie que les fonctions de consommation ne lisent que les valeurs sauvegardées."""
     usage = make_usage()
     assert view.message_usage({"role": "assistant", "content": "x"}) is None  # anciens messages
     assert view.message_usage({"role": "assistant", "content": "x", "usage": "invalide"}) is None
@@ -504,8 +555,11 @@ def test_usage_helpers_read_saved_values_only():
     assert view.usage_rows(usage)[1]["Agent"] == "Planning Agent"  # nom interne du journal -> nom affiché
 
 
-def test_conversation_usage_sums_saved_usages_and_never_underestimates_cost():
-    def conversation(*usages):
+def test_conversation_usage_sums_saved_usages_and_never_underestimates_cost() -> None:
+    """Vérifie que le cumul additionne les consommations sauvegardées sans jamais sous-estimer le coût."""
+
+    def conversation(*usages: dict[str, Any] | None) -> dict[str, Any]:
+        """Construit une conversation dont chaque réponse porte la consommation donnée (ou aucune)."""
         messages = [{"role": "user", "content": "demande"}]
         for usage in usages:
             messages.append({"role": "assistant", "content": "réponse", **({"usage": usage} if usage else {})})
@@ -523,7 +577,8 @@ def test_conversation_usage_sums_saved_usages_and_never_underestimates_cost():
     assert mixed["total"]["prompt_tokens"] == 30000
 
 
-def test_usage_is_shown_folded_under_each_answer_and_cumulated_in_details(ui):
+def test_usage_is_shown_folded_under_each_answer_and_cumulated_in_details(ui: SimpleNamespace) -> None:
+    """Vérifie que la consommation est repliée sous chaque réponse et cumulée dans les détails techniques."""
     ui.holder.orchestrator = FakeOrchestrator("Première réponse")
     ui.holder.orchestrator.last_usage = make_usage("1a2b3c4d")
     send(ui.app, "Une soirée à Namur")
@@ -547,7 +602,8 @@ def test_usage_is_shown_folded_under_each_answer_and_cumulated_in_details(ui):
     assert chat_texts(app)[1] == ("assistant", "Première réponse")
 
 
-def test_old_answers_without_usage_have_no_consumption_block(ui):
+def test_old_answers_without_usage_have_no_consumption_block(ui: SimpleNamespace) -> None:
+    """Vérifie que les réponses sans consommation sauvegardée n'affichent aucun bloc de consommation."""
     send(ui.app, "Une soirée")
     assert not [expander for expander in ui.app.expander if expander.label.startswith("Consommation")]
     assert not any("Consommation de la conversation" in caption.value for caption in ui.app.caption)
@@ -555,14 +611,15 @@ def test_old_answers_without_usage_have_no_consumption_block(ui):
 
 # ##### Verrouillage optimiste #####
 
-def modify_elsewhere(directory, conversation_id, text="Message envoyé depuis le terminal"):
-    """Autre fenêtre (onglet, terminal Rich) : charge, ajoute un échange, sauvegarde."""
+def modify_elsewhere(directory: Path, conversation_id: str, text: str = "Message envoyé depuis le terminal") -> None:
+    """Simule une autre fenêtre (onglet, terminal Rich) : charge, ajoute un échange, sauvegarde."""
     other = dao.load_conversation(conversation_id, directory)
     other["messages"] += [{"role": "user", "content": text}, {"role": "assistant", "content": "Réponse du terminal"}]
     dao.save_conversation(other, directory)
 
 
-def test_conflict_detection_matches_the_dao_message(tmp_path):
+def test_conflict_detection_matches_the_dao_message(tmp_path: Path) -> None:
+    """Vérifie que is_conflict reconnaît le message de conflit du DAO et lui seul."""
     conversation = dao.create_conversation("Une soirée")
     dao.save_conversation(conversation, tmp_path)
     stale = dict(conversation)
@@ -573,7 +630,8 @@ def test_conflict_detection_matches_the_dao_message(tmp_path):
     assert not view.is_conflict(dao.ConversationError("Impossible d'écrire la conversation."))
 
 
-def test_stale_conversation_is_reloaded_with_a_warning_and_the_message_is_not_replayed(ui):
+def test_stale_conversation_is_reloaded_with_a_warning_and_the_message_is_not_replayed(ui: SimpleNamespace) -> None:
+    """Vérifie qu'une copie obsolète est rechargée avec un avertissement, sans rejouer le message."""
     app = ui.app
     send(app, "Une soirée")
     cid = saved(ui.directory)[0]["conversation_id"]
@@ -593,7 +651,8 @@ def test_stale_conversation_is_reloaded_with_a_warning_and_the_message_is_not_re
     assert dao.load_conversation(cid, ui.directory)["messages"][-2]["content"] == "Ajoute un traiteur"
 
 
-def test_validation_click_on_a_stale_copy_is_never_replayed(ui):
+def test_validation_click_on_a_stale_copy_is_never_replayed(ui: SimpleNamespace) -> None:
+    """Vérifie qu'un clic de validation sur une copie obsolète n'est jamais rejoué."""
     pending = {"workflow": {"pending_input": {"kind": "plan_approval", "content": "Plan à approuver ?", "revision": 0}}}
     ui.holder.orchestrator = FakeOrchestrator("Plan à approuver ?", status="waiting", event_data=pending)
     app = ui.app
@@ -608,7 +667,8 @@ def test_validation_click_on_a_stale_copy_is_never_replayed(ui):
     assert ui.factory.call_count == 1
 
 
-def test_rename_respects_the_lock_and_keeps_the_active_copy_current(ui):
+def test_rename_respects_the_lock_and_keeps_the_active_copy_current(ui: SimpleNamespace) -> None:
+    """Vérifie que le renommage respecte le verrou et garde la copie active à jour."""
     app = ui.app
     send(app, "Une soirée")
     cid = saved(ui.directory)[0]["conversation_id"]
@@ -623,10 +683,97 @@ def test_rename_respects_the_lock_and_keeps_the_active_copy_current(ui):
     assert dao.load_conversation(cid, ui.directory)["title"] == "Soirée de Noël"
 
 
-def test_partial_cost_keeps_the_known_agent_costs_and_explains_the_missing_total():
+def test_partial_cost_keeps_the_known_agent_costs_and_explains_the_missing_total() -> None:
+    """Vérifie qu'un coût partiel garde les coûts connus par agent et explique l'absence de total."""
     usage = make_usage()
     usage["agents"]["planning agent"]["cost"] = None  # second modèle sans tarif
     usage["total"]["cost"] = None
     assert view.usage_cost(usage) == "Coût total non estimé : tarif manquant pour le modèle d'un agent."
     rows = view.usage_rows(usage)
     assert rows[0]["Coût estimé (USD)"] == 0.0021 and rows[1]["Coût estimé (USD)"] is None
+
+
+# ##### Tokens en direct dans le fil des agents #####
+
+def llm_event(agent: str, prompt: int, completion: int) -> dict[str, Any]:
+    """Construit une trace « LLM » avec les tokens d'entrée et de sortie donnés."""
+    return {"agent": agent, "type": "LLM", "texte": "appel au modèle", "prompt_tokens": prompt,
+            "completion_tokens": completion}
+
+
+def test_live_trace_attaches_each_call_tokens_to_the_action_it_produced() -> None:
+    """Vérifie que LiveTrace rattache les tokens de chaque appel à l'action qu'il a produite."""
+    live = view.LiveTrace()
+    assert live.feed(llm_event("Supervisor", 5700, 244)) is None  # mis de côté, pas encore d'action
+    step = live.feed({"agent": "Supervisor", "type": "ACTION", "texte": "planning_agent : {'instruction': 'x'}"})
+    assert step == ["Supervisor", "délègue au Planning Agent : date et horaires", 5700, 244]
+    live.feed({"agent": "planning agent", "type": "DEMANDE", "texte": "{}"})
+    live.feed(llm_event("planning agent", 1063, 218))
+    live.feed(llm_event("Supervisor", 99, 1))  # un autre agent : ne se mélange pas
+    weather = live.feed({"agent": "planning agent", "type": "ACTION", "texte": "get_meteo : {}"})
+    assert weather == ["Planning Agent", "consulte la météo", 1063, 218]
+    assert live.steps[1] == ["Planning Agent", "reçoit sa mission"]  # étape sans appel : pas de tokens
+    assert live.totals == {"Supervisor": (5799, 245), "Planning Agent": (1063, 218)}
+    assert live.total() == (6862, 463)
+
+
+def test_failed_or_repeated_calls_are_never_lost() -> None:
+    """Vérifie que les tokens des appels échoués ou répétés ne sont jamais perdus."""
+    live = view.LiveTrace()
+    live.feed(llm_event("planning agent", 2055, 141))
+    assert live.feed({"agent": "planning agent", "type": "INFO", "code": "invalid_output",
+                      "texte": "Sortie invalide : Expecting value"}) == \
+        ["Planning Agent", "répond dans un mauvais format : correction demandée", 2055, 141]
+    live.feed(llm_event("planning agent", 10, 1))
+    live.feed({"agent": "planning agent", "type": "INFO", "code": "invalid_output", "texte": "Sortie invalide"})
+    assert live.steps[-1][2:] == [2065, 142]  # même étape répétée : tokens cumulés
+    live.feed(llm_event("decision making agent", 300, 30))  # appel interrompu, aucune action
+    live.flush()
+    assert live.steps[-1] == ["Decision-Making Agent", "appel au modèle sans action retenue", 300, 30]
+    assert view.progress_step({"agent": "planning agent", "type": "INFO", "code": "tool_budget", "texte": "x"}) \
+        == ("Planning Agent", "atteint son budget d'outils : réponse finale exigée")
+
+
+def test_tokens_are_shown_in_grey_next_to_the_action_with_the_agent_cumulative() -> None:
+    """Vérifie que les tokens s'affichent en gris à côté de l'action, avec le cumul de l'agent."""
+    markdown = view.bubble_markdown("Planning Agent", [("reçoit sa mission", None), ("consulte la météo", (1063, 218))],
+                                    (3000, 450))
+    header, first, second = markdown.split("  \n")
+    assert header == ":blue[**Planning Agent**] :gray[· cumul 3 000 entrée · 450 sortie]"
+    assert first == "reçoit sa mission"
+    assert second == "consulte la météo :gray[1 063 entrée · 218 sortie]"
+    steps = [["Supervisor", "analyse la demande", 5700, 244], ["Planning Agent", "consulte la météo", 1063, 218]]
+    assert view.timeline_label(steps, 4, False) == \
+        "Organisation terminée en 4 s · 2 agents · 2 étapes · 7 225 tokens"
+
+
+class TokenOrchestrator(FakeOrchestrator):
+    """Comme le Supervisor réel : chaque appel au modèle est tracé avant l'action qu'il décide."""
+
+    def run(self, request: str, *, event_data: dict[str, Any] | None = None,
+            messages: list[dict[str, Any]] | None = None, interactive: bool = False) -> str:
+        """Émet une séquence de traces avec tokens (Supervisor puis Planning Agent) et renvoie la réponse."""
+        trace.tracer("Supervisor", "DEMANDE", "contexte")
+        trace.tracer("Supervisor", "LLM", "appel", prompt_tokens=5700, completion_tokens=244)
+        trace.action("Supervisor", "planning_agent : {'instruction': 'x'}")
+        trace.tracer("planning agent", "DEMANDE", "{}")
+        trace.tracer("planning agent", "LLM", "appel", prompt_tokens=1063, completion_tokens=218)
+        trace.action("planning agent", "get_next_day : {}")
+        trace.tracer("planning agent", "LLM", "appel", prompt_tokens=1298, completion_tokens=86)
+        trace.response("planning agent", '{"start": "2026-12-12T20:00", "end": "2026-12-12T23:59"}')
+        trace.tracer("Supervisor", "INFO", "État : success")
+        return self.response
+
+
+def test_streamlit_thread_shows_live_tokens_per_action_and_cumulative(ui: SimpleNamespace) -> None:
+    """Vérifie que le fil Streamlit affiche en direct les tokens par action et le cumul par agent."""
+    ui.holder.orchestrator = TokenOrchestrator("Résultat consolidé.")
+    send(ui.app, "Une soirée à Namur")
+    bubbles = [(m.name, m.markdown[0].value.split("  " + chr(10))) for m in ui.app.chat_message
+               if m.name not in ("user", "assistant")]
+    supervisor, planning = bubbles[0], bubbles[1]
+    assert supervisor[1][2] == "délègue au Planning Agent : date et horaires :gray[5 700 entrée · 244 sortie]"
+    assert planning[1][0] == ":blue[**Planning Agent**] :gray[· cumul 2 361 entrée · 304 sortie]"
+    assert planning[1][2] == "calcule une date :gray[1 063 entrée · 218 sortie]"
+    assert planning[1][3] == "rend son résultat :gray[1 298 entrée · 86 sortie]"
+    assert ui.app.status[0].label.endswith("· 8 609 tokens")

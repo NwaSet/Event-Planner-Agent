@@ -1,7 +1,8 @@
-"""Périmètre Budgetary et réparation temporaire, sans LLM réel."""
+"""Teste le périmètre de l'agent budgétaire et la reprise des sorties invalides, sans LLM réel."""
 
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -15,22 +16,26 @@ from model.event_state import EventRun, encode
 ALLOCATION = {"venue": .4, "catering": .4, "provider": .2}
 
 
-def message(content=None, *calls):
+def message(content: str | None = None, *calls: SimpleNamespace) -> SimpleNamespace:
+    """Construit une fausse réponse du LLM avec un texte et d'éventuels appels d'outils."""
     return SimpleNamespace(content=content, tool_calls=list(calls) or None)
 
 
-def call(name, **arguments):
+def call(name: str, **arguments: Any) -> SimpleNamespace:
+    """Construit un faux appel d'outil dont les arguments sont encodés en JSON."""
     return SimpleNamespace(id=name, function=SimpleNamespace(name=name, arguments=encode(arguments)))
 
 
 @pytest.fixture(autouse=True)
-def simulated_llm(monkeypatch):
+def simulated_llm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Coupe les traces et fait échouer tout appel au LLM qu'un test n'a pas explicitement simulé."""
     monkeypatch.setattr(trace, "tracer", Mock())
     monkeypatch.setattr(agent_module, "chat", Mock(side_effect=AssertionError("LLM non simulé")))
 
 
 @pytest.mark.parametrize("interactive", [False, True])
-def test_unknown_scope_does_not_become_an_empty_allocation(interactive):
+def test_unknown_scope_does_not_become_an_empty_allocation(interactive: bool) -> None:
+    """Vérifie qu'un périmètre budgétaire inconnu exige les tâches au lieu d'une allocation vide."""
     run = EventRun("Organise la soirée", interactive=interactive)
     run.remember({"budget_total": 10000})
     budget, _, _, _ = create_all_agents()
@@ -47,11 +52,15 @@ def test_unknown_scope_does_not_become_an_empty_allocation(interactive):
 
 @pytest.mark.parametrize("interactive", [False, True])
 @pytest.mark.parametrize("category", list(ALLOCATION))
-def test_implicitly_registered_selection_is_the_budget_scope(monkeypatch, interactive, category):
+def test_implicitly_registered_selection_is_the_budget_scope(
+        monkeypatch: pytest.MonkeyPatch, interactive: bool, category: str) -> None:
+    """Vérifie qu'une sélection enregistrée implicitement devient à elle seule le périmètre du budget."""
     run = EventRun("Une prestation", interactive=interactive)
     run.remember({"budget_total": 10000})
     _, _, _, decision = create_all_agents()
-    def choose(messages, **kwargs):
+
+    def choose(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
+        """Simule l'agent de décision en choisissant le premier candidat et sa première offre."""
         row = json.loads(messages[1]["content"])["search"]["candidates"][0]
         selected = {"id": row["id"]}
         if category == "catering":
@@ -59,6 +68,7 @@ def test_implicitly_registered_selection_is_the_budget_scope(monkeypatch, intera
         if category == "provider":
             selected["kit_id"] = row["kits"][0]["id"]
         return message(encode(selected))
+
     monkeypatch.setattr(agent_module, "chat", choose)
     assert run.delegate(decision, "Choisir", category)["status"] == "success"
     assert not run.scope_declared
@@ -70,7 +80,8 @@ def test_implicitly_registered_selection_is_the_budget_scope(monkeypatch, intera
 
 
 @pytest.mark.parametrize("succeeds", [False, True])
-def test_budget_invalid_output_can_retry_unchanged_once(monkeypatch, succeeds):
+def test_budget_invalid_output_can_retry_unchanged_once(monkeypatch: pytest.MonkeyPatch, succeeds: bool) -> None:
+    """Vérifie qu'une sortie budgétaire invalide n'est retentée qu'une fois et ne bloque pas la sélection."""
     run = EventRun("Soirée complète", interactive=True)
     run.remember({"budget_total": 10000}, list(ALLOCATION))
     budget, _, _, decision = create_all_agents()
@@ -95,12 +106,15 @@ def test_budget_invalid_output_can_retry_unchanged_once(monkeypatch, succeeds):
 
 
 @pytest.mark.parametrize("budget_total", [None, 10000])
-def test_requested_services_finish_with_or_without_budget(monkeypatch, budget_total):
+def test_requested_services_finish_with_or_without_budget(
+        monkeypatch: pytest.MonkeyPatch, budget_total: int | None) -> None:
+    """Vérifie que les services demandés sont tous sélectionnés, avec ou sans budget global."""
     supervisor_turn = 0
     budget_calls = 0
     selections = []
 
-    def fake(messages, agent=None, **kwargs):
+    def fake(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule le Supervisor, l'agent budgétaire et l'agent de décision selon la trace reproduite."""
         nonlocal supervisor_turn, budget_calls
         if agent == "Supervisor":
             supervisor_turn += 1

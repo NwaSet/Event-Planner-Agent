@@ -1,16 +1,20 @@
-"""Overpass et distance à vol d'oiseau, repris de WIP/fonction.py."""
+"""Permet de classer les villes candidates par distance à vol d'oiseau, grâce aux coordonnées d'Overpass.
+
+Repris de WIP/fonction.py : select_filtered renvoie les villes les plus proches d'une commune,
+overpass_endpoint et masked_url préparent l'URL interrogée et sa version affichable dans les traces.
+"""
 
 import os
 import json
 import re
 import unicodedata
-import requests
-
-from dotenv import load_dotenv
 from functools import lru_cache
 from pathlib import Path
 from math import radians, sin, cos, asin, sqrt, isfinite
 from urllib.parse import urlsplit, urlunsplit
+
+import requests
+from dotenv import load_dotenv
 
 from data.cities.caterers import CITIES as CATERER_CITIES
 from data.cities.providers import CITIES as PROVIDER_CITIES
@@ -27,14 +31,24 @@ CITIES = {
 }
 
 
-def _city_key(value):
+def _city_key(value: str) -> str:
+    """Normalise un nom de ville pour la comparaison : minuscules, sans accents ni tirets."""
     return " ".join("".join(char for char in unicodedata.normalize("NFKD", value.casefold())
                             if not unicodedata.combining(char)).replace("-", " ").split())
 
 
-def distance(lat1, lon1, lat2, lon2) -> float:
-    """Calcule la distance à vol d'oiseau en kilomètres."""
+def distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Calcule la distance à vol d'oiseau en kilomètres (formule de haversine).
 
+    Args:
+        lat1: Latitude du premier point, en degrés.
+        lon1: Longitude du premier point, en degrés.
+        lat2: Latitude du second point, en degrés.
+        lon2: Longitude du second point, en degrés.
+
+    Returns:
+        Distance en kilomètres.
+    """
     lat1, lon1, lat2, lon2 = map(
         radians, [lat1, lon1, lat2, lon2]
     )
@@ -48,8 +62,22 @@ def distance(lat1, lon1, lat2, lon2) -> float:
     return 6371 * 2 * asin(sqrt(min(1, a)))
 
 
-def select_filtered(file_name: str, citie: str, x: int = 5, *, cities=None) -> list[str]:
-    """Villes les plus proches ; adaptation de WIP/fonction.py aux candidats compatibles."""
+def select_filtered(file_name: str, citie: str, x: int = 5, *, cities: list[str] | None = None) -> list[str]:
+    """Renvoie les villes candidates les plus proches (WIP/fonction.py adapté aux candidats compatibles).
+
+    Args:
+        file_name: Catalogue de villes à utiliser : « caterers », « providers » ou « venues ».
+        citie: Commune de départ.
+        x: Nombre maximal de villes renvoyées.
+        cities: Villes candidates ; celles du catalogue file_name si None.
+
+    Returns:
+        Au plus x villes, de la plus proche à la plus éloignée.
+
+    Raises:
+        ValueError: Si OVERPASS_URL manque ou si les villes ne sont pas géolocalisées.
+        RuntimeError: Si Overpass est injoignable ou renvoie une réponse invalide.
+    """
     cities = CITIES[file_name] if cities is None else cities
     citie = citie.strip()
     if x <= 0 or not citie or not cities:
@@ -64,7 +92,7 @@ def select_filtered(file_name: str, citie: str, x: int = 5, *, cities=None) -> l
 
 
 def overpass_endpoint(configured: str) -> str:
-    """URL réellement interrogée à partir de OVERPASS_URL.
+    """Renvoie l'URL réellement interrogée à partir de OVERPASS_URL.
 
     - URL de base (« https://overpass-api.de/api ») : /interpreter est ajouté ;
     - URL complète (« …/api/interpreter », avec ou sans « / » final) : gardée telle quelle ;
@@ -72,6 +100,12 @@ def overpass_endpoint(configured: str) -> str:
       assistants IA ne comprend pas l'Overpass QL ; l'interpréteur est au même niveau
       (« …/v1/<clé>/interpreter »). Ajouter /interpreter après /mcp donnait une erreur 404.
     La requête (?…) éventuelle est conservée.
+
+    Args:
+        configured: Valeur de OVERPASS_URL.
+
+    Returns:
+        URL de l'interpréteur Overpass.
     """
     url = urlsplit(configured.strip())
     path = url.path.rstrip("/")
@@ -87,7 +121,14 @@ _SECRET_SEGMENT = re.compile(r"^(?:(?=.*\d)[A-Za-z0-9_\-]{16,}|[A-Za-z0-9_\-]{24
 
 
 def masked_url(url: str) -> str:
-    """URL lisible dans les journaux : identifiants, segments ressemblant à une clé et requête masqués."""
+    """Rend une URL lisible dans les journaux : identifiants, segments type clé et requête masqués.
+
+    Args:
+        url: URL à masquer.
+
+    Returns:
+        URL sans secret, affichable dans les traces.
+    """
     parts = urlsplit(url)
     host = parts.hostname or ""
     if parts.port:
@@ -96,7 +137,8 @@ def masked_url(url: str) -> str:
     return urlunsplit((parts.scheme, host, path, "***" if parts.query else "", ""))
 
 
-def _trace_endpoint(configured, endpoint):
+def _trace_endpoint(configured: str, endpoint: str) -> None:
+    """Trace l'URL Overpass effective (masquée), en signalant une URL MCP corrigée."""
     from model import trace  # import local : la géographie reste utilisable sans l'affichage Rich
 
     note = (" (URL MCP de OVERPASS_URL remplacée par l'interpréteur Overpass ; corrigez le .env)"
@@ -105,7 +147,11 @@ def _trace_endpoint(configured, endpoint):
 
 
 @lru_cache(maxsize=128)
-def _rank_cities(citie, cities, endpoint, api_key):
+def _rank_cities(citie: str, cities: tuple[str, ...], endpoint: str, api_key: str) -> tuple[str, ...]:
+    """Interroge Overpass et classe les villes candidates de la plus proche à la plus éloignée de citie.
+
+    Le résultat est mis en cache : les arguments sont hachables (tuple trié des villes).
+    """
     # requests n'ajoute pas /interpreter à l'URL de base du serveur.
     configured, endpoint = endpoint, overpass_endpoint(endpoint)
     _trace_endpoint(configured, endpoint)
