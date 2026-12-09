@@ -21,7 +21,7 @@ from data.cities.providers import CITIES as PROVIDER_CITIES
 from data.cities.venues import CITIES as VENUE_CITIES
 
 # Même fichier que model/llm.py, quel que soit le dossier de lancement.
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=True)  # le .env prime sur le terminal
 
 
 CITIES = {

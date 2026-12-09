@@ -337,7 +337,12 @@ def test_writer_plan_and_email_approval_with_buttons(ui: SimpleNamespace, real_s
     assert state["event_data"]["workflow"]["pending_input"]["kind"] == "email_approval"
     assert state["event_data"]["results"]["documents"] == []  # rien d'approuvé sans clic
     count = len(real_supervisor.seen)
-    app.button(key="approve_email_approval" if approved else "refuse_email_approval").click().run()
+    if approved:
+        app.button(key="approve_email_approval").click().run()
+    else:  # « Refuser » ouvre le champ de correction ; l'envoyer vide enregistre un simple « non »
+        app.button(key="refuse_email_approval").click().run()
+        assert app.text_area(key="refusal_reason") is not None
+        app.button(key="send_refusal").click().run()
     assert len(real_supervisor.seen) == count  # validation sans nouvel appel LLM
     state = dao.load_conversation(cid, ui.directory)
     document = state["event_data"]["results"]["documents"][0]
@@ -345,6 +350,60 @@ def test_writer_plan_and_email_approval_with_buttons(ui: SimpleNamespace, real_s
     assert [message["content"] for message in state["messages"]][2::2] == ["Génère le mail pour le traiteur.", "oui",
                                                                            "oui" if approved else "non"]
     assert not any(button.key and button.key.startswith("approve_") for button in app.button)
+
+
+def test_refusal_message_keeps_only_a_non_empty_correction() -> None:
+    """Vérifie qu'un refus sans motif reste « non » et qu'un motif suit le préfixe de correction."""
+    assert view.refusal_message("") == view.refusal_message("   ") == "non"
+    assert view.refusal_message(None) == "non"
+    assert view.refusal_message("  Plutôt\n à Liège ") == "Non. Correction demandée : Plutôt à Liège"
+
+
+def test_refusing_a_draft_with_a_reason_rewrites_it_directly(ui: SimpleNamespace, real_supervisor: SimpleNamespace,
+                                                             organized_conversation: dict[str, Any]) -> None:
+    """Vérifie qu'un refus motivé du brouillon relance aussitôt le Writer avec la correction, sans Supervisor."""
+    drafts = ["Objet : Devis\nBonjour,\nUn devis ?", "Objet : Devis\nBonjour,\nUn devis pour 80 personnes ?"]
+    instructions = []
+
+    def simulated(messages: list[dict[str, Any]], agent: str | None = None, **kwargs: Any) -> SimpleNamespace:
+        """Simule le LLM : le Supervisor délègue au Writer, qui soumet un brouillon par rédaction."""
+        real_supervisor.seen.append(agent)
+        if agent == "Supervisor":
+            return tool_response(call("writer_agent", instruction="Rédiger le mail demandé."))
+        instructions.append(messages[1]["content"])
+        return tool_response(call("ask_user", message=drafts[len(instructions) - 1]))
+
+    real_supervisor.patch(simulated)
+    app, cid = ui.app, organized_conversation["conversation_id"]
+    send(app, "Génère le mail pour le traiteur.")
+    app.button(key="approve_plan_approval").click().run()
+    assert "Un devis ?" in chat_texts(app)[-1][1]
+    app.button(key="refuse_email_approval").click().run()
+    assert not any(button.key == "approve_email_approval" for button in app.button)  # formulaire à la place
+    app.text_area(key="refusal_reason").input("Précise que nous serons 80 personnes.")
+    app.button(key="send_refusal").click().run()  # valeur du formulaire transmise à l'envoi
+    assert real_supervisor.seen[-2:] == ["writer agent", "writer agent"]  # aucun appel au Supervisor
+    assert "nous serons 80 personnes" in instructions[-1]
+    state = dao.load_conversation(cid, ui.directory)
+    assert state["messages"][-2]["content"] == "Non. Correction demandée : Précise que nous serons 80 personnes."
+    assert state["event_data"]["workflow"]["pending_input"]["kind"] == "email_approval"
+    assert state["event_data"]["workflow"]["pending_input"]["content"] == drafts[1]
+    assert state["event_data"]["results"]["documents"][0]["approved"] is False  # le premier reste refusé
+    assert any(button.key == "approve_email_approval" for button in app.button)
+
+
+def test_cancelling_a_refusal_sends_nothing(ui: SimpleNamespace, real_supervisor: SimpleNamespace,
+                                            organized_conversation: dict[str, Any]) -> None:
+    """Vérifie qu'annuler un refus masque le champ de correction sans rien envoyer."""
+    real_supervisor.patch(lambda messages, agent=None, **kwargs: tool_response(
+        call("writer_agent", instruction="Rédiger.")))
+    app = ui.app
+    send(app, "Génère le mail pour le traiteur.")
+    count = len(dao.load_conversation(organized_conversation["conversation_id"], ui.directory)["messages"])
+    app.button(key="refuse_plan_approval").click().run()
+    app.button(key="cancel_refusal").click().run()
+    assert any(button.key == "approve_plan_approval" for button in app.button)
+    assert len(dao.load_conversation(organized_conversation["conversation_id"], ui.directory)["messages"]) == count
 
 
 # ##### Scénario G — navigation et reruns #####

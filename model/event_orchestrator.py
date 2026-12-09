@@ -281,6 +281,9 @@ class Supervisor(Agent):
                 response = super().run(encode(run.conversation_context(messages)) if interactive else request, counters=run.counters,
                                        completed=lambda: run.complete() and not run.can_repair(),
                                        validate=run.validate_final, summary=run.turn_summary if interactive else run.summary)
+                # Fin de tour réussie : la validation du plan est demandée d'office à l'utilisateur.
+                if interactive and run.request_validation(response):
+                    response = run.turn_summary("")
             self.last_status = ("waiting" if self.event_data["workflow"]["pending_input"] else
                                 "success" if run.successful() or (interactive and run.direct_reply is not None) else "partial")
             if not interactive and (not run.successful() or run.costs()["details"]):
