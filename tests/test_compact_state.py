@@ -156,7 +156,8 @@ def test_compact_initial_batch_then_revision_persists_ids_and_full_messages(tmp_
 
     monkeypatch.setattr(agent_module, "chat", fake)
     original = run_conversation("Salle à Namur pour 100 personnes", directory=tmp_path, orchestrator_factory=create_orchestrator)
-    assert original["status"] == "completed" and stages == ["Supervisor", "decision making agent"]
+    # Fin de tour réussie : validation du plan demandée d'office.
+    assert original["status"] == "waiting" and stages == ["Supervisor", "decision making agent"]
     assert original["event_details"] == {} and len(original["messages"]) == 2
     original_id = original["event_data"]["results"]["venue"]["id"]
 

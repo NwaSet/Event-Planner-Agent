@@ -26,6 +26,25 @@ if TYPE_CHECKING:
 
 PENDING = ("pending", "invalidated")
 TASKS = ("planning", "budget", "venue", "catering", "provider", "documents")
+# Question ajoutée d'office à la réponse finale du Supervisor (voir EventRun.request_validation).
+VALIDATION_QUESTION = ("Validez-vous cette proposition ? Répondez « oui » pour l'approuver, "
+                       "ou « non » suivi de la correction souhaitée.")
+# « non » suivi d'un motif : « non, plutôt à Liège », « Non. Correction demandée : … ».
+_REFUSAL = re.compile(r"^\s*(?:non|no|n)\b[\s,.;:!?\-–—]*(.*\S)", re.IGNORECASE | re.DOTALL)
+
+
+def refusal_reason(text: str) -> str | None:
+    """Renvoie la correction qui accompagne un refus (« non, … »), ou None sans motif.
+
+    Args:
+        text: Réponse de l'utilisateur à une validation.
+
+    Returns:
+        Motif du refus nettoyé, ou None si le texte n'est pas un refus motivé.
+    """
+    match = _REFUSAL.match(text) if isinstance(text, str) else None
+    reason = match.group(1).strip(" .!?,;:-–—") if match else ""
+    return trace.clean_text(reason) if reason else None
 REQUIREMENT_PROPERTIES = {
     "city": {"type": "string"}, "province": {"type": "string"},
     "location_scope": {"type": "string", "enum": ["city", "nearest", "province_fallback"],
@@ -308,6 +327,7 @@ class EventRun:
         self.direct_reply = None
         self.answered_question = None
         self.resume_writer = None
+        self.deferred_validation = None  # validation d'office mise de côté pendant une nouvelle demande
         self.search_filters = {}  # Essais de recherche du tour, jamais des exigences persistantes.
         self.event_data = {"requirements": {},
                            "results": {"planning": None, "budget": None, "venue": None, "catering": None,
@@ -469,8 +489,9 @@ class EventRun:
             return True
         if type(pending.get("revision")) is not int:
             return False
+        # resume vaut None pour une validation demandée d'office (aucune rédaction à reprendre).
         return pending["kind"] == "email_approval" or (isinstance(pending.get("plan"), dict)
-                                                       and isinstance(pending.get("resume"), dict))
+                                                       and isinstance(pending.get("resume", False), (dict, type(None))))
 
     def _drop_invalid_requirements(self) -> None:
         """Retire (et signale) chaque exigence rechargée invalide au lieu de l'utiliser."""
@@ -2088,25 +2109,74 @@ class EventRun:
                     return True
             return False
         answer = text.strip().casefold().rstrip(".! ")
-        if answer not in ("oui", "o", "yes", "y", "non", "n", "no"):
+        correction = refusal_reason(text)
+        if answer not in ("oui", "o", "yes", "y", "non", "n", "no") and correction is None:
+            if pending["kind"] == "plan_approval" and not pending.get("resume"):
+                # Validation demandée d'office : mise de côté pendant une nouvelle demande, sans valoir
+                # accord ni refus ; rétablie après une simple question, redemandée après des actions.
+                self.deferred_validation = pending
+                self.event_data["workflow"]["pending_input"] = None
+                # Ignorée au démarrage tant que la validation était en attente : enregistrée maintenant.
+                self.register_document_request()
             return False
         if pending["revision"] != self.event_data["workflow"]["revision"]:
             raise ValueError("Cette validation appartient à une ancienne version du plan.")
-        approved = answer in ("oui", "o", "yes", "y")
+        approved = correction is None and answer in ("oui", "o", "yes", "y")
         self.event_data["workflow"]["pending_input"] = None
         self.turn_actions = True
         if pending["kind"] == "email_approval":
             self.record("documents", {"status": "success" if approved else "refused",
                 **({"error": "Brouillon refusé ; aucun envoi."} if not approved else {}),
                 "result": {"content": pending["content"], "approved": approved, "revision": pending["revision"]}})
-        else:
-            self.event_data["workflow"]["plan_approval"] = {key: pending[key] for key in ("content", "plan", "revision")}
-            self.event_data["workflow"]["plan_approval"]["approved"] = approved
-            if approved:
-                self.event_data["tasks"].setdefault("documents", {})["status"] = "pending"
-                self.resume_writer = pending["resume"]
-            else:
-                self.record("documents", {"status": "refused", "error": "Plan global refusé ; aucun email généré ni envoyé."})
+            if correction is not None:
+                # Refus motivé : Writer réécrit aussitôt le brouillon avec la correction demandée,
+                # qui sera de nouveau soumis à validation (jamais approuvé sans accord explicite).
+                document = self.event_data["tasks"]["documents"].get("document") or self.describe_document("email")
+                self.event_data["tasks"]["documents"] = {"status": "pending", "document": {
+                    **document, "request": document.get("request", "") + "\nCorrection demandée après refus du brouillon : " + correction}}
+                self.attempts.pop("documents", None)
+                self.resume_writer = {"instruction": "Réécrire le brouillon refusé en appliquant cette correction : " + correction}
+            return True
+        self.event_data["workflow"]["plan_approval"] = {key: pending[key] for key in ("content", "plan", "revision")}
+        self.event_data["workflow"]["plan_approval"]["approved"] = approved
+        # Une validation demandée d'office en fin de tour n'a pas de rédaction à reprendre.
+        if approved and pending.get("resume"):
+            self.event_data["tasks"].setdefault("documents", {})["status"] = "pending"
+            self.resume_writer = pending["resume"]
+        elif not approved and (pending.get("resume") or "documents" in self.event_data["tasks"]):
+            self.record("documents", {"status": "refused", "error": "Plan global refusé ; aucun email généré ni envoyé."})
+        # Refus motivé du plan : la correction revient au Supervisor, qui révise le plan dans ce tour.
+        return correction is None
+
+    def request_validation(self, response: str) -> bool:
+        """Demande d'office l'approbation du plan à la fin d'un tour réussi du Supervisor.
+
+        Rien n'est demandé si une réponse est déjà attendue, si le tour n'a rien produit ou
+        échoué, ou si ce même plan a déjà reçu une réponse de l'utilisateur.
+
+        Args:
+            response: Réponse finale du Supervisor, présentée avec la question de validation.
+
+        Returns:
+            True si une validation est désormais en attente, sinon False.
+        """
+        workflow = self.event_data["workflow"]
+        if not self.interactive or workflow["pending_input"]:
+            return False
+        if not self.turn_actions:
+            # Simple question sans action : la validation mise de côté reste en attente, inchangée.
+            if self.deferred_validation:
+                workflow["pending_input"] = self.deferred_validation
+            return False
+        if not self.successful():
+            return False
+        plan = deepcopy(compact_plan(self.event_data, workflow["revision"]))
+        previous = workflow["plan_approval"]
+        if previous and previous["plan"] == plan:
+            return False
+        workflow["plan_approval"] = None
+        workflow["pending_input"] = {"kind": "plan_approval", "content": response.rstrip() + "\n\n" + VALIDATION_QUESTION,
+                                     "plan": plan, "revision": workflow["revision"], "resume": None}
         return True
 
     def conversation_context(self, messages: list[dict[str, Any]] | None) -> dict[str, Any]:

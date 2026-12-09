@@ -248,3 +248,52 @@ def test_log_report_accepts_a_separate_agents_rate(tmp_path: Path, capsys: pytes
     assert "0.001800" in capsys.readouterr().out
     with pytest.raises(SystemExit):
         usages._report(["--input", "1", "--output", "2", "--input-agents", "0.1", "--log", str(log)])
+
+
+# ---------- Température par profil et message d'erreur 400 ----------
+
+def test_temperature_is_sent_only_when_configured_for_the_profile(
+        two_models: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une température vide n'est pas envoyée et que chaque profil garde la sienne."""
+    monkeypatch.setattr(llm, "TEMPERATURE", "")
+    monkeypatch.setattr(llm, "TEMPERATURE_AGENTS", "0,3")  # virgule décimale acceptée
+    llm.chat([], agent="Supervisor")
+    llm.chat([], agent="planning agent")
+    orchestrator, agents = (c["api"] for c in two_models)
+    assert "temperature" not in orchestrator.call_args.kwargs
+    assert agents.call_args.kwargs["temperature"] == 0.3
+
+
+def test_invalid_temperature_names_the_variable_of_the_profile(
+        two_models: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'une température invalide est refusée avant l'appel, en nommant la bonne variable."""
+    monkeypatch.setattr(llm, "TEMPERATURE", "chaud")
+    monkeypatch.setattr(llm, "TEMPERATURE_AGENTS", "3")
+    with pytest.raises(llm.ErreurLLM, match="LLM_TEMPERATURE_ORCHESTRATOR"):
+        llm.chat([], agent="Supervisor")
+    with pytest.raises(llm.ErreurLLM, match="LLM_TEMPERATURE_AGENTS"):
+        llm.chat([], agent="writer agent")
+    assert two_models == []  # aucun client créé, donc aucun appel envoyé
+
+
+def test_bad_request_shows_only_the_provider_message_with_a_temperature_hint(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que l'erreur 400 reprend le seul message du fournisseur et conseille la bonne variable."""
+    import httpx2 as httpx
+
+    body = {"error": {"code": "invalid_request_error", "message": "`temperature` is deprecated for this model.",
+                      "type": "invalid_request_error", "param": "secret-du-corps"}}
+    error = llm.openai.BadRequestError("texte-brut", body=body,
+                                       response=httpx.Response(400, request=httpx.Request("POST", "https://example.test")))
+
+    def refuse(**kwargs: Any) -> None:
+        """Simule un appel refusé par le fournisseur (erreur 400)."""
+        raise error
+
+    monkeypatch.setattr(llm, "TEMPERATURE", "0.3")
+    monkeypatch.setattr(llm, "client", lambda *_: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=refuse))))
+    with pytest.raises(llm.ErreurLLM) as raised:
+        llm.chat([], agent="Supervisor")
+    text = str(raised.value)
+    assert "`temperature` is deprecated for this model." in text and "LLM_TEMPERATURE_ORCHESTRATOR" in text
+    assert "secret-du-corps" not in text and "invalid_request_error" not in text and "texte-brut" not in text

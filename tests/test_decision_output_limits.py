@@ -218,7 +218,7 @@ def test_party_nested_json_then_length_and_catering_only_resume(
     saved = load_conversation(conversation["conversation_id"], tmp_path)
     conversation = continue_conversation(saved, "Réessaie uniquement le traiteur", directory=tmp_path,
                                          orchestrator_factory=create_orchestrator)
-    assert conversation["status"] == "completed", conversation["messages"][-1]
+    assert conversation["status"] == "waiting", conversation["messages"][-1]  # validation d'office
     assert called_tasks == ["catering"]
     data = conversation["event_data"]
     assert data["results"]["catering"] == selected["catering"]

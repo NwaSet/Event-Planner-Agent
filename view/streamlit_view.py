@@ -30,6 +30,8 @@ APP_TITLE = "Event Planner Agent"
 NEW_TITLE = "Nouvelle conversation"
 PLACEHOLDER = "Décris ton événement ou pose une question…"
 RUNNING_LABEL = "Organisation de votre événement en cours…"
+# Hauteur initiale (px) du fil de discussion ; le CSS de STYLE l'ajuste ensuite à la fenêtre.
+CHAT_HEIGHT = 600
 WELCOME_TITLE = "Organiser votre événement"
 BANNER = Path(__file__).resolve().parents[1] / "assets" / "banniere.png"
 LOGO = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
@@ -45,6 +47,8 @@ STATUS_LABELS = {"running": "Non finalisée", "completed": "Terminée", "partial
                  "waiting": "Réponse attendue"}
 # Réponses exactes reconnues par `EventRun.resolve_pending` : mêmes opérations que le terminal.
 APPROVE, REFUSE = "oui", "non"
+# Préfixe d'un refus motivé, reconnu par `refusal_reason` (model/event_state.py).
+CORRECTION_PREFIX = "Non. Correction demandée : "
 
 AGENT_LABELS = {"Supervisor": "Supervisor", "planning agent": "Planning Agent",
                 "budgetary agent": "Budgetary Agent", "decision making agent": "Decision-Making Agent",
@@ -477,7 +481,7 @@ def _init_state() -> None:
     if "conversation" in state:
         return
     state.update(conversation=None, busy=False, queued=None, notice=None, warning=None, traces={}, history=None,
-                 dialog=None)
+                 dialog=None, refusing=False)
     # Un rechargement du navigateur rouvre la conversation active, sans aucun appel LLM.
     conversation_id = st.query_params.get("c")
     if conversation_id:
@@ -505,7 +509,7 @@ def _new_conversation() -> None:
     """Ferme la conversation active pour en commencer une nouvelle (ignoré pendant un traitement)."""
     if st.session_state.busy:
         return
-    st.session_state.update(conversation=None, notice=None, warning=None)
+    st.session_state.update(conversation=None, notice=None, warning=None, refusing=False)
     st.query_params.clear()
 
 
@@ -516,7 +520,7 @@ def _open_conversation(conversation_id: str) -> None:
         return
     try:
         state.conversation = load_conversation(conversation_id, _directory())
-        state.update(notice=None, warning=None)
+        state.update(notice=None, warning=None, refusing=False)
         st.query_params["c"] = conversation_id
     except ConversationError as error:
         state.notice = str(error)
@@ -603,7 +607,36 @@ def _queue(text: str | None) -> None:
     state = st.session_state
     if state.busy or not isinstance(text, str) or not text.strip():
         return
-    state.update(queued=text, busy=True, notice=None, warning=None)
+    state.update(queued=text, busy=True, notice=None, warning=None, refusing=False)
+
+
+def refusal_message(reason: Any) -> str:
+    """Renvoie le message envoyé pour un refus : « non » seul, ou suivi de la correction saisie.
+
+    Args:
+        reason: Correction saisie par l'utilisateur (peut être vide).
+
+    Returns:
+        « non », ou le préfixe de correction suivi du motif nettoyé.
+    """
+    text = " ".join(reason.split()) if isinstance(reason, str) else ""
+    return CORRECTION_PREFIX + text if text else REFUSE
+
+
+def _start_refusal() -> None:
+    """Affiche le champ de correction sous la validation en attente."""
+    if not st.session_state.busy:
+        st.session_state.refusing = True
+
+
+def _cancel_refusal() -> None:
+    """Masque le champ de correction sans rien envoyer."""
+    st.session_state.refusing = False
+
+
+def _send_refusal() -> None:
+    """Envoie le refus avec la correction saisie, pour que les agents corrigent directement."""
+    _queue(refusal_message(st.session_state.get("refusal_reason")))
 
 
 def _on_chat_submit() -> None:
@@ -626,6 +659,10 @@ STYLE = """
 /* Fil des agents (conteneurs key="agents_saved" / "agents_live") : bulles rapprochées. */
 [class*="st-key-agents_"] [data-testid="stVerticalBlock"] { gap: 0.35rem; }
 [class*="st-key-agents_"] [data-testid="stChatMessage"] { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+/* Fil de discussion (key="chat_scroll") : la hauteur fixe active le défilement automatique ; son
+   parent (seul sélecteur interne utilisé, via :has) occupe la fenêtre entre le titre et la saisie. */
+div:has(> .st-key-chat_scroll) { flex: 0 0 auto !important;
+                                 height: max(12rem, calc(100dvh - 17.5rem)) !important; }
 /* Logo rond de l'accueil, centré au-dessus du titre. */
 .st-key-welcome_logo { align-items: center; }
 /* Bannière bord à bord en haut de la barre latérale. Les marges latérales de la barre ne sont
@@ -821,11 +858,22 @@ def _pending_controls(conversation: dict[str, Any]) -> None:
     if pending["kind"] not in labels:
         return
     approve, refuse = labels[pending["kind"]]
+    if st.session_state.refusing:
+        # Refus motivé : la correction est envoyée avec le « non » et appliquée aussitôt.
+        with st.form("refusal_form", border=True):
+            st.text_area("Pourquoi refusez-vous ? Décrivez la correction souhaitée.", key="refusal_reason",
+                         placeholder="Exemple : je préfère une salle à Liège, avec un budget de 3 000 €.")
+            left, right = st.columns(2)
+            left.form_submit_button("Envoyer la correction", type="primary", icon=":material/send:",
+                                    width="stretch", on_click=_send_refusal, key="send_refusal")
+            right.form_submit_button("Annuler", width="stretch", on_click=_cancel_refusal, key="cancel_refusal")
+        st.caption("Sans correction, le refus est simplement enregistré. Aucun email n'est envoyé.")
+        return
     left, right = st.columns(2)
     left.button(approve, type="primary", width="stretch", on_click=_queue, args=(APPROVE,),
                 key=f"approve_{pending['kind']}")
-    right.button(refuse, width="stretch", on_click=_queue, args=(REFUSE,), key=f"refuse_{pending['kind']}")
-    st.caption("Pour demander une modification, décrivez-la dans la zone de saisie. "
+    right.button(refuse, width="stretch", on_click=_start_refusal, key=f"refuse_{pending['kind']}")
+    st.caption("Refuser permet d'indiquer la correction souhaitée, appliquée directement. "
                "Rien n'est approuvé sans votre clic ; aucun email n'est envoyé.")
 
 
@@ -851,7 +899,8 @@ def _execute(request: str) -> None:
             step = live.feed(event)
             if event.get("type") == "LLM":  # consommation en direct : statut et cumul de la bulle
                 prompt, completion = live.total()
-                status.update(label=f":shimmer[{RUNNING_LABEL}] · {_count(prompt + completion)} tokens")
+                # expanded=True : sans lui, chaque mise à jour du libellé replierait le fil en cours.
+                status.update(label=f":shimmer[{RUNNING_LABEL}] · {_count(prompt + completion)} tokens", expanded=True)
                 if current["agent"] == AGENT_LABELS.get(event.get("agent"), event.get("agent")):
                     refresh_bubble()
                 return
@@ -996,6 +1045,17 @@ def _chat() -> None:
     # Saisie déclarée avant l'exécution : elle s'affiche déjà désactivée pendant le traitement.
     _input_bar(conversation)
 
+    # Fil de discussion dans un conteneur à défilement automatique (natif) : il suit le dernier
+    # message tant que l'utilisateur est en bas ; dès qu'il fait défiler, il reste où il est, et
+    # le suivi reprend quand il revient en bas. La hauteur fixe est requise pour l'activer ; le
+    # CSS l'adapte ensuite à la fenêtre (voir STYLE, .st-key-chat_scroll).
+    with st.container(height=CHAT_HEIGHT, autoscroll=True, border=False, key="chat_scroll"):
+        _conversation_thread(conversation)
+
+
+def _conversation_thread(conversation: dict[str, Any] | None) -> None:
+    """Affiche les messages, la validation en attente et exécute le message en file, dans le fil."""
+    state = st.session_state
     pending = pending_input(conversation)
     if conversation:
         messages = conversation["messages"]

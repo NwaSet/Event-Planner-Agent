@@ -29,7 +29,10 @@ from model import usage as usages
 # --- Configuration ----------------------------------------------------------
 
 RACINE = Path(__file__).resolve().parent.parent
-load_dotenv(RACINE / ".env")
+# override=True : le fichier .env l'emporte sur les variables déjà présentes dans le terminal
+# (VS Code, avec python.terminal.useEnvFile, y copie le .env à l'ouverture et garderait sinon
+# d'anciennes valeurs après une modification du fichier).
+load_dotenv(RACINE / ".env", override=True)
 
 ORCHESTRATEUR = "Supervisor"  # seul agent servi par la configuration « orchestrateur »
 # Plafond de sortie du Decision-Making Agent : une sélection ne contient que quelques IDs.
@@ -106,6 +109,39 @@ def prix(agent: str = ORCHESTRATEUR) -> tuple[float | None, float | None]:
     return entree, sortie
 
 
+# Température d'échantillonnage de chaque profil. Vide : le paramètre n'est pas envoyé et le
+# modèle garde son réglage par défaut (obligatoire pour Claude Opus/Sonnet 4.7 et plus récents,
+# qui refusent toute température inférieure à 1). Pas de reprise entre profils : les deux
+# fournisseurs n'acceptent pas forcément les mêmes valeurs.
+TEMPERATURE = _env("LLM_TEMPERATURE_ORCHESTRATOR")
+TEMPERATURE_AGENTS = _env("LLM_TEMPERATURE_AGENTS")
+
+
+def temperature(agent: str = ORCHESTRATEUR) -> float | None:
+    """Renvoie la température configurée pour le profil de cet agent, ou None si elle n'est pas envoyée.
+
+    Args:
+        agent: Nom de l'agent.
+
+    Returns:
+        Température entre 0 et 2, ou None si la variable du profil est vide.
+
+    Raises:
+        ErreurLLM: Si la valeur du .env n'est pas un nombre entre 0 et 2.
+    """
+    texte = TEMPERATURE if agent == ORCHESTRATEUR else TEMPERATURE_AGENTS
+    if not texte:
+        return None
+    try:
+        valeur = float(texte.replace(",", "."))
+    except ValueError:
+        valeur = -1.0
+    if not 0 <= valeur <= 2:
+        raise ErreurLLM(f"LLM_TEMPERATURE{configuration(agent)['suffixe']} doit être un nombre entre 0 et 2 "
+                        "(ex. 0.3), ou rester vide pour ne pas envoyer de température.")
+    return valeur
+
+
 FICHIER_TRACES = RACINE / "data/logs/logs.jsonl"
 JOURNAL = deque(maxlen=1000)                 # derniers appels du processus, mémoire bornée
 ATTENTES_429 = [2, 5, 10, 20, 30, 60]        # secondes d'attente entre les essais si 429
@@ -148,6 +184,19 @@ def description_erreur(erreur: BaseException, max_length: int = 500) -> str:
 run_counters = ContextVar("run_counters", default=None)
 # Tokens cumulés de la demande en cours, tous agents confondus (voir model/usage.py).
 run_usage = ContextVar("run_usage", default=None)
+
+
+def _detail_erreur(erreur: openai.APIStatusError) -> str:
+    """Renvoie le seul message d'erreur du fournisseur, nettoyé et tronqué ("" s'il n'y en a pas).
+
+    Le corps brut n'est jamais recopié : seul son champ « message » (format OpenAI ou Anthropic)
+    est repris, car il nomme le paramètre refusé sans détail technique.
+    """
+    corps = getattr(erreur, "body", None)
+    if isinstance(corps, dict) and isinstance(corps.get("error"), dict):
+        corps = corps["error"]
+    message = corps.get("message") if isinstance(corps, dict) else None
+    return traces.clean_text(message, 300) if isinstance(message, str) and message.strip() else ""
 
 
 def count_llm_call() -> None:
@@ -223,8 +272,7 @@ def client(agent: str = ORCHESTRATEUR) -> openai.OpenAI:
 
 # --- Appel au modèle --------------------------------------------------------
 
-def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, agent: str = "?",
-         temperature: float = 0.3) -> Any:
+def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, agent: str = "?") -> Any:
     """Envoie la conversation `messages` au modèle et renvoie son message de réponse.
 
     Les erreurs 429 et 5xx donnent lieu à de nouvelles tentatives ; les autres erreurs du
@@ -233,8 +281,7 @@ def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
     Args:
         messages: Historique de la conversation au format Chat Completions.
         tools: Liste de schémas d'outils (format OpenAI), ou None.
-        agent: Nom de l'agent qui fait l'appel (pour le profil, les traces et les coûts).
-        temperature: Température d'échantillonnage.
+        agent: Nom de l'agent qui fait l'appel (pour le profil, la température, les traces et les coûts).
 
     Returns:
         Message du modèle, avec deux attributs utiles :
@@ -248,7 +295,10 @@ def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
     """
     config = configuration(agent)
     modele, base_url, suffixe = config["model"], config["base_url"], config["suffixe"]
-    parametres = {"model": modele, "messages": messages, "temperature": temperature}
+    parametres = {"model": modele, "messages": messages}
+    temperature_profil = temperature(agent)
+    if temperature_profil is not None:
+        parametres["temperature"] = temperature_profil
     if agent == "decision making agent":
         # Une sélection contient quelques IDs ; le plafond couvre aussi sa réparation.
         parametres["max_tokens"] = MAX_TOKENS_DECISION
@@ -294,12 +344,18 @@ def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = No
         except openai.APIConnectionError:
             raise ErreurLLM(f"Impossible de joindre {base_url}.\n"
                             "  Vérifiez votre connexion internet (ou, avec Ollama, que 'ollama serve' tourne).") from None
-        except openai.BadRequestError:
+        except openai.BadRequestError as erreur:
             # Une erreur sémantique ne se corrige pas en renvoyant la même requête.
-            # Le corps de la réponse n'est pas recopié : il peut contenir des détails techniques.
-            raise ErreurLLM("Requête refusée par le fournisseur (erreur 400).\n"
-                            "  Vérifiez que ce modèle sait appeler des outils (tools),\n"
-                            "  sinon choisissez-en un autre dans le .env.") from None
+            # Seul le message du fournisseur est repris (voir _detail_erreur), jamais le corps brut.
+            detail = _detail_erreur(erreur)
+            if "temperature" in detail.lower():
+                conseil = (f"  Ce modèle refuse la température envoyée : laissez LLM_TEMPERATURE{suffixe}\n"
+                           "  vide dans le .env (les modèles Claude récents n'acceptent que leur réglage par défaut).")
+            else:
+                conseil = ("  Vérifiez que ce modèle sait appeler des outils (tools) et accepte les paramètres\n"
+                           f"  envoyés (LLM_TEMPERATURE{suffixe}), sinon choisissez-en un autre dans le .env.")
+            raise ErreurLLM(f"Requête refusée par le fournisseur (erreur 400)"
+                            f"{' : ' + detail if detail else '.'}\n{conseil}") from None
         except openai.InternalServerError as erreur:
             # Panne passagère du fournisseur : une seule nouvelle tentative, puis message neutre.
             if erreurs_serveur == len(ATTENTES_5XX):

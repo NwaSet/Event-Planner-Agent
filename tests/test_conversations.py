@@ -272,7 +272,7 @@ def test_actual_supervisor_snapshot_keeps_selected_names_and_finances_after_cata
     monkeypatch.setattr(agent, "chat", chat)
     supervisor = create_orchestrator()
     conversation = controller.run_conversation("Prestataire son", directory=tmp_path, orchestrator_factory=lambda: supervisor)
-    assert conversation["status"] == "completed" and chat.call_count == 3
+    assert conversation["status"] == "waiting" and chat.call_count == 3  # validation d'office
     assert conversation["event_details"] == {}
     assert "B-Sound Events" in conversation["messages"][-1]["content"]
     assert "3 000,00" in conversation["messages"][-1]["content"]

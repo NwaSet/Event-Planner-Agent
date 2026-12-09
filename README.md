@@ -67,6 +67,7 @@ Then edit `.env`. **Never commit `.env` or an API key** (`.env` is ignored by Gi
 | `LLM_API_KEY_AGENTS` | no | Key of the agents' provider; when empty, the orchestrator key is used **only if the agents use the same URL** |
 | `LLM_PRICE_INPUT_PER_M_ORCHESTRATOR`, `LLM_PRICE_OUTPUT_PER_M_ORCHESTRATOR` | no | Indicative prices (USD per million tokens) of the Supervisor model |
 | `LLM_PRICE_INPUT_PER_M_AGENTS`, `LLM_PRICE_OUTPUT_PER_M_AGENTS` | no | Indicative prices of the agents' model; when empty, the orchestrator prices are used only if the agents use the same model and URL |
+| `LLM_TEMPERATURE_ORCHESTRATOR`, `LLM_TEMPERATURE_AGENTS` | no | Sampling temperature (0 to 2) of each profile; when empty, no temperature is sent and the model keeps its default. Leave it empty for Claude Opus/Sonnet 4.7 and later on `api.anthropic.com`, which reject any value below 1. Each line applies to its own profile only |
 | `OVERPASS_URL` | yes for the nearest-commune search | Overpass endpoint (see [section 7](#7-tools-and-external-services)) |
 | `OVERPASS_KEY` | no | Sent as the `X-API-Key` header |
 
@@ -74,6 +75,8 @@ Notes:
 
 - Use **one exact model identifier** per profile, and a model that supports tool calls. A router such as `openrouter/free` answers with a different model on every call, so runs and costs cannot be compared.
 - The orchestrator key is never sent to another provider: a different `LLM_BASE_URL_AGENTS` needs its own `LLM_API_KEY_AGENTS` (except a local server such as Ollama).
+- `.env` values take precedence over variables already set in the terminal (for example copied there by VS Code's `python.terminal.useEnvFile`). The file is read at startup: restart the application after changing it.
+- On a 400 error, the message shows the provider's own error message (never the raw response body), with a hint about `LLM_TEMPERATURE_*` when the temperature is refused.
 - The former names `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_PRICE_INPUT_PER_M` and `LLM_PRICE_OUTPUT_PER_M` are still accepted for the orchestrator.
 - In `.env`, an inline comment needs a space before `#` (`LLM_MODEL_AGENTS=x  # comment`); otherwise the comment becomes part of the value.
 
@@ -91,8 +94,8 @@ The interface opens on **http://127.0.0.1:8501** (Streamlit's default port; the 
 
 - **Left panel**: banner, *Nouvelle conversation*, and the saved conversations, most recently modified first. The **⋯** menu renames or deletes a conversation (deletion asks for confirmation).
 - **New conversation**: logo, title *Organiser votre événement*, clickable example requests and a centred input field.
-- **Conversation**: user and Supervisor messages. While a request runs, the **trace panel** shows each agent in its own bubble (round logo for the Supervisor, an icon for each specialist), what it is doing, and the **tokens consumed live** (see [section 10](#10-traces-logs-and-costs)). When the request ends, the trace collapses into one line above the answer, for example `Organisation terminée en 14 s · 3 agents · 12 étapes · 23 450 tokens`; clicking it reopens the details.
-- **Approvals**: *Approuver* / *Refuser* buttons for the plan and the email draft; a clarification or a requested change is typed in the input field.
+- **Conversation**: user and Supervisor messages, in a thread that fills the window above the input field. It **follows the latest message automatically** while the user is at the bottom; scrolling up stops the following, and coming back to the bottom resumes it. While a request runs, the **trace panel** shows each agent in its own bubble (round logo for the Supervisor, an icon for each specialist), what it is doing, and the **tokens consumed live** (see [section 10](#10-traces-logs-and-costs)). When the request ends, the trace collapses into one line above the answer, for example `Organisation terminée en 14 s · 3 agents · 12 étapes · 23 450 tokens`; clicking it reopens the details.
+- **Approvals**: *Approuver* / *Refuser* buttons for the plan and the email draft. *Refuser* opens a field to explain the correction wanted, applied directly (see [section 9](#9-human-validation)); sending it empty records a plain refusal. A clarification or another request is typed in the input field.
 - **+ button**: in an open conversation, the button left of the input shows the conversation-wide consumption, the truncated traces of the last request and the saved event state.
 
 Opening a conversation never calls a model. The active conversation is kept in the URL (`?c=<id>`), so a reload reopens it.
@@ -114,11 +117,11 @@ python main.py --current-console  # stay in the current terminal
 ```text
 Votre événement > Organise une soirée à Namur pour 100 personnes avec un budget de 10 000 €.
        → Budgetary splits the budget, Planning proposes a date, Decision-Making selects
-         a venue, a caterer and a technical provider; Python prints the costed summary.
-Vous > Rédige un email pour demander un devis au traiteur.
-       → The consolidated plan is shown for approval.
+         a venue, a caterer and a technical provider; the costed answer asks for approval.
 Vous > oui                                 (Streamlit: "Approuver le plan")
-       → Writer prepares the draft, shown for approval.
+       → The plan is stored as approved, without any LLM call.
+Vous > Rédige un email pour demander un devis au traiteur.
+       → The plan is already approved: Writer prepares the draft, shown for approval.
 Vous > oui                                 (Streamlit: "Approuver ce brouillon")
        → The exact draft is stored as approved. Nothing is sent.
 Vous > Finalement nous serons 150.
@@ -352,13 +355,15 @@ All these functions accept an optional `directory` argument (used by the tests).
 
 | Control point | What the user decides | On refusal |
 |---|---|---|
-| **Plan approval**, before an email is drafted | The consolidated plan (date, venue, caterer, provider, costs) | No email is drafted; the plan is kept and can be revised |
-| **Draft approval** (emails) | The exact email text | The draft is stored as refused; nothing is sent |
+| **Plan approval**, asked automatically at the end of every successful Supervisor turn that changed the plan, and before an email is drafted if the plan is not approved yet | The consolidated plan (date, venue, caterer, provider, costs) | No email is drafted; with a correction, the Supervisor revises the plan in the same turn and asks again |
+| **Draft approval** (emails) | The exact email text | The draft is stored as refused and nothing is sent; with a correction, Writer rewrites the draft directly and submits it again |
 | **Clarification** | Answers a question of the Supervisor, or of Python when an email recipient is ambiguous | The answer becomes the next turn |
 | **Conversation deletion** (Streamlit) | Confirms the deletion | Nothing is deleted |
 
 - Approvals are answered by *oui* / *non* (also `o`, `yes`, `y` / `n`, `no`; a final `.` or `!` is ignored).
-- A *oui*/*non* answer to a draft, and a refusal of the plan, are handled entirely in Python, without any LLM call. Approving the plan starts Writer.
+- A **refusal with a correction** is *non* followed by the reason, e.g. `non, nous serons 80` (Streamlit sends `Non. Correction demandée : …`). The refusal is recorded first, then the correction is applied: the Supervisor revises the plan, or Writer rewrites the refused draft.
+- A plain *oui*/*non* answer is handled entirely in Python, without any LLM call. Approving a plan asked before an email starts Writer; approving a plan asked at the end of a turn only records the approval.
+- A plan already answered is not asked again while it stays identical. A new request typed while an end-of-turn approval is pending sets it aside (neither approval nor refusal): a simple question keeps it pending, a change asks again for the revised plan.
 - A requested summary (not an email) needs neither approval and is stored as a plain document.
 - A change requested during a validation is treated as a revision, never as an implicit approval.
 - No sending or booking mechanism exists in the code.

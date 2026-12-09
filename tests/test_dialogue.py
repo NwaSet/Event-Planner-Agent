@@ -175,7 +175,9 @@ def test_clarification_is_saved_restored_and_answered_without_losing_original(
 
     monkeypatch.setattr(agent_module, "chat", answer)
     updated = continue_conversation(reopened, "À Namur", directory=tmp_path, orchestrator_factory=create_orchestrator)
-    assert updated["event_data"]["workflow"]["pending_input"] is None and updated["event_data"]["results"]["venue"]
+    # La clarification est résolue ; la fin de tour réussie demande d'office la validation du plan.
+    assert updated["event_data"]["workflow"]["pending_input"]["kind"] == "plan_approval"
+    assert updated["event_data"]["workflow"]["pending_input"]["resume"] is None and updated["event_data"]["results"]["venue"]
     assert updated["event_data"]["requirements"]["city"] == "Namur"
     assert updated["event_data"]["workflow"]["plan_approval"] is None
 
@@ -476,3 +478,59 @@ def test_two_conversations_stay_independent_and_error_does_not_poison_next_turn(
     assert recovered["conversation_id"] != second["conversation_id"]
     assert load_conversation(second["conversation_id"], tmp_path) == second
     assert len(list(tmp_path.glob("*.json"))) == 2
+
+
+# ---------- Validation demandée d'office en fin de tour ----------
+
+def test_refusal_reason_reads_only_a_motivated_no() -> None:
+    """Vérifie que seul un « non » suivi d'un motif est un refus motivé."""
+    assert event_state.refusal_reason("non") is None and event_state.refusal_reason("Non !") is None
+    assert event_state.refusal_reason("Non. Correction demandée : plutôt à Liège") == "Correction demandée : plutôt à Liège"
+    assert event_state.refusal_reason("non, 80 personnes") == "80 personnes"
+    assert event_state.refusal_reason("nouvelle salle") is None and event_state.refusal_reason("oui") is None
+
+
+def test_end_of_turn_asks_validation_and_yes_approves_without_llm(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie que la fin de tour demande d'office la validation et qu'un « oui » l'enregistre sans LLM."""
+    monkeypatch.setattr(agent_module, "chat", fake_initial)
+    conversation = run_conversation("Salle à Namur", directory=tmp_path, orchestrator_factory=create_orchestrator)
+    pending = conversation["event_data"]["workflow"]["pending_input"]
+    assert conversation["status"] == "waiting" and pending["kind"] == "plan_approval" and pending["resume"] is None
+    assert pending["content"].endswith(event_state.VALIDATION_QUESTION)
+    assert conversation["messages"][-1]["content"] == pending["content"]
+    monkeypatch.setattr(agent_module, "chat", Mock(side_effect=AssertionError("Pas de LLM pour un oui")))
+    approved = continue_conversation(load_conversation(conversation["conversation_id"], tmp_path), "oui",
+                                     directory=tmp_path, orchestrator_factory=create_orchestrator)
+    workflow = approved["event_data"]["workflow"]
+    assert approved["status"] == "completed" and workflow["pending_input"] is None
+    assert workflow["plan_approval"]["approved"] is True and "documents" not in approved["event_data"]["tasks"]
+
+
+def test_motivated_refusal_is_applied_by_the_supervisor_and_asks_again(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vérifie qu'un « non » motivé enregistre le refus, fait réviser le plan puis redemande la validation."""
+    monkeypatch.setattr(agent_module, "chat", fake_initial)
+    conversation = run_conversation("Salle à Namur", directory=tmp_path, orchestrator_factory=create_orchestrator)
+    revision = conversation["event_data"]["workflow"]["revision"]
+    received = []
+
+    def revise(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None,
+               agent: str | None = None) -> SimpleNamespace:
+        """Simule le Supervisor qui applique la correction (80 personnes) puis le spécialiste."""
+        if agent == "Supervisor":
+            received.append(json.loads(messages[1]["content"])["current_request"])
+            return message(None, call("revise_event", requirements={"guests": 80}),
+                           call("decision_making_agent", demande="Salle", category="venue", tasks=["venue"]))
+        return first_choice(messages)
+
+    monkeypatch.setattr(agent_module, "chat", revise)
+    updated = continue_conversation(load_conversation(conversation["conversation_id"], tmp_path),
+                                    "Non. Correction demandée : nous serons 80 personnes.",
+                                    directory=tmp_path, orchestrator_factory=create_orchestrator)
+    workflow = updated["event_data"]["workflow"]
+    assert received and "80 personnes" in received[0]
+    assert workflow["approval_archive"][-1]["approved"] is False  # le refus reste tracé
+    assert updated["event_data"]["requirements"]["guests"] == 80 and workflow["revision"] > revision
+    assert updated["status"] == "waiting" and workflow["pending_input"]["kind"] == "plan_approval"
+    assert workflow["pending_input"]["revision"] == workflow["revision"]
