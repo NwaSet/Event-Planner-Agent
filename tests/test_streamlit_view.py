@@ -254,6 +254,50 @@ def test_without_budget_no_budgetary_step(ui: SimpleNamespace) -> None:
     assert steps and not any("Budgetary" in step for step in steps) and saved(ui.directory)[0]["status"] == "completed"
 
 
+def test_each_answer_keeps_its_agent_timeline_after_later_turns_and_reopening(ui: SimpleNamespace) -> None:
+    """Vérifie que le fil des agents d'un tour reste visible après le tour suivant et après réouverture."""
+    ui.holder.orchestrator = FakeOrchestrator("Plan proposé", actions=["budgetary_agent : {'instruction': 'Répartir'}"])
+    send(ui.app, "Soirée à Namur, 100 personnes, budget 10 000 €")
+    ui.holder.orchestrator = FakeOrchestrator("Traiteur changé", actions=[
+        "decision_making_agent : {'instruction': 'x', 'category': 'catering'}"])
+    send(ui.app, "Change le traiteur")
+    assert len(ui.app.status) == 2  # un fil replié par réponse, pas seulement le dernier
+    steps = [action for _, actions in agent_timeline(ui.app) for action in actions]
+    assert "délègue au Budgetary Agent : répartition du budget" in steps
+    assert "délègue au Decision-Making Agent : sélection d'un traiteur" in steps
+    # Sauvegardé avec chaque réponse : une nouvelle session (sans mémoire) affiche les deux fils.
+    conversation = dao.load_conversation(saved(ui.directory)[0]["conversation_id"], ui.directory)
+    answers = [message for message in conversation["messages"] if message["role"] == "assistant"]
+    assert all(view.message_timeline(message) for message in answers)
+    app = AppTest.from_file(APP, default_timeout=30)
+    app.session_state["conversations_dir"] = str(ui.directory)
+    app.run()
+    app.button(key="open_" + conversation["conversation_id"]).click().run()
+    assert len(app.status) == 2 and ui.factory.call_count == 2
+
+
+def test_message_timeline_ignores_missing_or_invalid_values() -> None:
+    """Vérifie que les anciens messages et les fils mal formés n'affichent aucun fil."""
+    valid = {"steps": [["Supervisor", "analyse la demande", 10, 2]], "seconds": 1.5, "failed": False}
+    assert view.message_timeline({"role": "assistant", "content": "x", "timeline": valid}) == valid
+    for timeline in (None, [], {"steps": [], "seconds": 1, "failed": False}, {"steps": [["Supervisor"]], "seconds": 1, "failed": False},
+                     {"steps": valid["steps"], "seconds": "1", "failed": False}, {"steps": valid["steps"], "seconds": 1}):
+        assert view.message_timeline({"role": "assistant", "content": "x", "timeline": timeline}) is None
+
+
+def test_failing_annotation_never_blocks_saving_the_answer(tmp_path: Path) -> None:
+    """Vérifie qu'une erreur dans le fil attaché à la réponse n'empêche pas la sauvegarde du tour."""
+    def annotate(message: dict[str, Any], conversation: dict[str, Any]) -> None:
+        """Commence à annoter puis échoue."""
+        message["timeline"] = {"steps": "incomplet"}
+        raise RuntimeError("affichage")
+
+    result = controller.run_conversation("Une fête", directory=tmp_path, orchestrator_factory=FakeOrchestrator,
+                                         annotate=annotate)
+    assert result["messages"][-1] == {"role": "assistant", "content": "Voici le résultat"}
+    assert dao.load_conversation(result["conversation_id"], tmp_path)["messages"][-1]["content"] == "Voici le résultat"
+
+
 # ##### Scénarios E et F — vrai Supervisor, LLM simulé #####
 
 @pytest.fixture

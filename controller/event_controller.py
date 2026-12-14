@@ -36,13 +36,16 @@ def _create_orchestrator(*, require_configuration: bool = True) -> "Agent":
 
 
 def run_conversation(request: str, *, directory: Path | str | None = None,
-                     orchestrator_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+                     orchestrator_factory: Callable[[], Any] | None = None,
+                     annotate: Callable[[dict[str, Any], dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Crée une conversation puis traite son premier message.
 
     Args:
         request: Première demande de l'utilisateur.
         directory: Dossier des conversations ; celui du projet si None.
         orchestrator_factory: Fabrique d'orchestrateur (utilisée par les tests) ; l'orchestrateur réel si None.
+        annotate: Fonction appelée avec (message, conversation) juste avant la sauvegarde finale ;
+            la vue Streamlit y attache le fil des agents du tour (clé « timeline »).
 
     Returns:
         Conversation mise à jour avec la réponse, le statut et l'état de l'événement.
@@ -51,11 +54,12 @@ def run_conversation(request: str, *, directory: Path | str | None = None,
         ConversationError: Si la demande est vide ou si la conversation ne peut pas être sauvegardée.
     """
     conversation = create_conversation(request)
-    return _run_turn(conversation, request, directory, orchestrator_factory)
+    return _run_turn(conversation, request, directory, orchestrator_factory, annotate)
 
 
 def continue_conversation(conversation: dict[str, Any], request: str, *, directory: Path | str | None = None,
-                          orchestrator_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
+                          orchestrator_factory: Callable[[], Any] | None = None,
+                          annotate: Callable[[dict[str, Any], dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Exécute un nouveau tour dans le même fichier ; charger seul ne déclenche aucune exécution.
 
     Args:
@@ -63,6 +67,8 @@ def continue_conversation(conversation: dict[str, Any], request: str, *, directo
         request: Nouveau message de l'utilisateur.
         directory: Dossier des conversations ; celui du projet si None.
         orchestrator_factory: Fabrique d'orchestrateur (utilisée par les tests) ; l'orchestrateur réel si None.
+        annotate: Fonction appelée avec (message, conversation) juste avant la sauvegarde finale ;
+            la vue Streamlit y attache le fil des agents du tour (clé « timeline »).
 
     Returns:
         Copie de la conversation mise à jour avec la réponse, le statut et l'état de l'événement.
@@ -74,11 +80,12 @@ def continue_conversation(conversation: dict[str, Any], request: str, *, directo
         raise ConversationError("Le message doit être non vide.")
     conversation = deepcopy(conversation)
     conversation["messages"].append({"role": "user", "content": request})
-    return _run_turn(conversation, request, directory, orchestrator_factory)
+    return _run_turn(conversation, request, directory, orchestrator_factory, annotate)
 
 
 def _run_turn(conversation: dict[str, Any], request: str, directory: Path | str | None,
-              orchestrator_factory: Callable[[], Any] | None) -> dict[str, Any]:
+              orchestrator_factory: Callable[[], Any] | None,
+              annotate: Callable[[dict[str, Any], dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Exécute un tour de l'orchestrateur, détermine le statut et sauvegarde la conversation avant et après.
 
     Les erreurs et interruptions deviennent une réponse et un statut ; une ConversationError levée par la
@@ -121,6 +128,11 @@ def _run_turn(conversation: dict[str, Any], request: str, directory: Path | str 
     if orchestrator is not None:
         conversation["event_data"] = deepcopy(getattr(orchestrator, "event_data", conversation["event_data"]))
         conversation["event_details"] = deepcopy(getattr(orchestrator, "event_details", conversation.get("event_details", {})))
+    if annotate is not None:
+        try:
+            annotate(message, conversation)
+        except Exception:  # un affichage annexe ne doit jamais empêcher la sauvegarde de la réponse
+            message.pop("timeline", None)
     try:
         save_conversation(conversation, directory)
     except ConversationError as error:

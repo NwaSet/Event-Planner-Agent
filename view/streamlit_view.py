@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -339,6 +340,30 @@ def message_usage(message: Any) -> dict[str, Any] | None:
     if not isinstance(usage, dict) or not isinstance(usage.get("total"), dict):
         return None
     return usage
+
+
+def message_timeline(message: Any) -> dict[str, Any] | None:
+    """Renvoie le fil des agents sauvegardé avec une réponse (clé « timeline »).
+
+    Chaque réponse garde ainsi son propre fil : les tours précédents restent consultables,
+    y compris après la réouverture de la conversation.
+
+    Args:
+        message: Message de la conversation.
+
+    Returns:
+        Le fil (steps, seconds, failed), ou None pour les anciens messages, un fil vide ou un format invalide.
+    """
+    timeline = message.get("timeline") if isinstance(message, dict) else None
+    if not isinstance(timeline, dict):
+        return None
+    steps = timeline.get("steps")
+    if (not isinstance(steps, list) or not steps
+            or any(not isinstance(step, list) or len(step) < 2 or not all(isinstance(part, str) for part in step[:2])
+                   for step in steps)
+            or not isinstance(timeline.get("seconds"), (int, float)) or not isinstance(timeline.get("failed"), bool)):
+        return None
+    return timeline
 
 
 def _count(value: int | float | None) -> str:
@@ -786,9 +811,14 @@ def bubble_markdown(agent: str, actions: list[str | tuple[str, tuple[int, int] |
     return "  \n".join(lines)
 
 
-def _timeline(last: dict[str, Any]) -> None:
-    """Affiche le fil des agents du dernier tour, replié sur une ligne ; un clic l'ouvre."""
-    status = st.container(key="agents_saved").status(
+def _timeline(last: dict[str, Any], key: str = "agents_saved") -> None:
+    """Affiche le fil des agents d'un tour, replié sur une ligne ; un clic l'ouvre.
+
+    Args:
+        last: Fil du tour (steps, seconds, failed).
+        key: Clé unique du conteneur : une par réponse affichée.
+    """
+    status = st.container(key=key).status(
         timeline_label(last["steps"], last["seconds"], last["failed"]), type="compact",
         state="error" if last["failed"] else "complete", expanded=False)
     running = {}  # cumul de chaque agent jusqu'à la fin de la bulle
@@ -829,12 +859,12 @@ def _usage_expander(usage: dict[str, Any]) -> None:
 
 
 def _message(role: str, content: str, *, card: str | None = None, timeline: dict[str, Any] | None = None,
-             usage: dict[str, Any] | None = None) -> None:
+             usage: dict[str, Any] | None = None, key: str = "agents_saved") -> None:
     """Affiche un message du chat, avec fil des agents, carte de validation et consommation éventuels."""
     avatar = agent_avatar("Supervisor") if role == "assistant" else None
     with st.chat_message(role, avatar=avatar):
         if timeline:
-            _timeline(timeline)
+            _timeline(timeline, key)
         if card:
             with st.container(border=True):
                 st.caption(card)
@@ -916,15 +946,22 @@ def _execute(request: str) -> None:
             current["actions"].append((step[1], step_tokens(step)))
             refresh_bubble()
 
+        def annotate(message: dict[str, Any], turn: dict[str, Any]) -> None:
+            """Attache le fil de ce tour à la réponse, avant sa sauvegarde : il reste visible ensuite."""
+            live.flush()  # appels sans action visible : toujours comptés dans le fil
+            if live.steps:
+                message["timeline"] = {"steps": deepcopy(live.steps), "seconds": round(time.monotonic() - start, 1),
+                                       "failed": turn["status"] in ("error", "interrupted")}
+
         previous = getattr(trace, "_listenner", None)
         conversation = state.conversation
         with _RUN_LOCK:
             trace.define_listenner(listen)
             try:
                 if conversation is None:
-                    result = run_conversation(request, directory=_directory())
+                    result = run_conversation(request, directory=_directory(), annotate=annotate)
                 else:
-                    result = continue_conversation(conversation, request, directory=_directory())
+                    result = continue_conversation(conversation, request, directory=_directory(), annotate=annotate)
             except ConversationError as error:
                 result = error.conversation  # résultat en mémoire si la sauvegarde finale a échoué
                 if result is None and conversation is not None and is_conflict(error):
@@ -1062,14 +1099,17 @@ def _conversation_thread(conversation: dict[str, Any] | None) -> None:
         last = state.traces.get(conversation["conversation_id"])
         for index, message in enumerate(messages):
             card, timeline = None, None
-            if index == len(messages) - 1 and message["role"] == "assistant" and last and last["steps"]:
-                timeline = last
+            if message["role"] == "assistant":
+                # Fil sauvegardé avec chaque réponse ; à défaut (ancien message), celui du dernier tour en mémoire.
+                timeline = message_timeline(message)
+                if timeline is None and index == len(messages) - 1 and last and last["steps"]:
+                    timeline = last
             if (index == len(messages) - 1 and message["role"] == "assistant" and pending
                     and conversation["status"] == "waiting" and message["content"] == pending.get("content")):
                 card = {"plan_approval": "Plan à valider", "email_approval": "Brouillon à valider — aucun envoi",
                         "clarification": "Question du Supervisor"}.get(pending["kind"])
             _message(message["role"], message["content"], card=card, timeline=timeline,
-                     usage=message_usage(message))
+                     usage=message_usage(message), key=f"agents_saved_{index}")
         if conversation["status"] == "running" and not state.queued:
             st.warning("Exécution non finalisée : seuls les éléments déjà sauvegardés sont disponibles. "
                        "Vous pouvez envoyer un nouveau message pour reprendre.")
