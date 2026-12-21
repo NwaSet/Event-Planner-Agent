@@ -40,6 +40,7 @@ Exemple : decision_making_agent(category="venue", instruction="Choisir une salle
 Ne refais pas un succès compatible ni une recherche no_match identique. Après un échec, poursuis les tâches indépendantes.
 Les erreurs techniques réparables ont au plus deux tentatives par tour, même avec les mêmes contraintes. Un no_match identique exige des critères utiles différents.
 Pour modifier, utilise revise_event ; replace=["venue"] demande une autre salle, replace=["planning"] une autre date,
+replace=["catering"] ou ["provider"] une autre entreprise (l'ancienne est exclue), replace_offer=["catering"] ou ["provider"] une autre formule ou un autre kit chez la même entreprise,
 remove=["catering"] retire la prestation, unset retire une contrainte abandonnée. Traite les tâches pending utiles.
 N'invente aucun effectif, plafond ou type d'espace. Les catalogues ne gèrent ni accès PMR, ni capacité assise distincte, ni fournisseur imposé.
 budget_total=null retire le plafond global ; un plafond de prestataire appartient à provider_constraints.max_budget.
@@ -150,7 +151,8 @@ class Supervisor(Agent):
 
             def revise(requirements: dict[str, Any] | None = None, replace: list[str] | None = None,
                        remove: list[str] | None = None, unset: list[str] | None = None,
-                       tasks: list[str] | None = None, document_kind: str | None = None) -> dict[str, Any]:
+                       tasks: list[str] | None = None, document_kind: str | None = None,
+                       replace_offer: list[str] | None = None) -> dict[str, Any]:
                 """Révise les contraintes et les tâches de l'événement (outil revise_event).
 
                 Renvoie le résultat de la révision, les tâches et les contraintes effectivement modifiées.
@@ -166,7 +168,7 @@ class Supervisor(Agent):
                     raise ValueError("tasks : liste non vide de tâches connues attendue.")
                 effective = run.supervisor_requirements(requirements)
                 outcome = run.revise_event(requirements=effective,
-                                           replace=replace, remove=remove, unset=unset)
+                                           replace=replace, remove=remove, unset=unset, replace_offer=replace_offer)
                 run.remember(tasks=tasks)
                 return {**outcome, "tasks": run.event_data["tasks"],
                         "requirements": {key: run.event_data["requirements"].get(key) for key in effective or {}}}
@@ -176,6 +178,7 @@ class Supervisor(Agent):
                 "requirements": {"type": "object", "properties": SUPERVISOR_REQUIREMENTS, "additionalProperties": False},
                 "tasks": {"type": "array", "items": {"type": "string", "enum": list(TASKS)}},
                 "replace": {"type": "array", "items": {"type": "string", "enum": list(TASKS)}},
+                "replace_offer": {"type": "array", "items": {"type": "string", "enum": ["catering", "provider"]}},
                 "remove": {"type": "array", "items": {"type": "string", "enum": ["venue", "catering", "provider", "documents"]}},
                 "unset": {"type": "array", "items": {"type": "string", "enum": list(REQUIREMENT_PROPERTIES)}},
             }, requis=[])))

@@ -379,7 +379,7 @@ The agents' main steps (missions, delegations, tool calls, results, format error
 - **Tokens per action**: after each action, the tokens of the LLM call(s) that led to it are shown in grey (`1 063 entrée · 218 sortie`).
 - **Totals**: the bubble header shows the agent's running total, and the status line shows the request total.
 - **Errors**: an output in the wrong format and a reached tool budget appear as steps, and so does a model call that produced no retained action.
-- **Retention**: the panel of the last request of each conversation is kept only for the current Streamlit session (lost on reload or in another tab).
+- **Retention**: the agent steps shown in each collapsed trace are saved with the answer in `data/conversations/`. The raw trace events of the **+** button are kept only for the current Streamlit session.
 
 The terminal prints the same events in colour.
 

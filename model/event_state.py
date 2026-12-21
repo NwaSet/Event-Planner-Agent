@@ -26,6 +26,23 @@ if TYPE_CHECKING:
 
 PENDING = ("pending", "invalidated")
 TASKS = ("planning", "budget", "venue", "catering", "provider", "documents")
+# Entreprises écartées par un remplacement explicite, sur le modèle de rejected_venues pour les salles.
+REJECTED_SUPPLIERS = {"catering": "rejected_caterers", "provider": "rejected_providers"}
+
+
+def supplier_selection(results: dict[str, Any], category: str) -> dict[str, Any] | None:
+    """Renvoie la sélection enregistrée d'un traiteur ou d'un prestataire.
+
+    Args:
+        results: Résultats de l'événement (event_data["results"]).
+        category: catering ou provider.
+
+    Returns:
+        Sélection {id, formula_id|kit_id}, ou None sans sélection.
+    """
+    if category == "provider":
+        return results["providers"][0] if results["providers"] else None
+    return results[category]
 # Question ajoutée d'office à la réponse finale du Supervisor (voir EventRun.request_validation).
 VALIDATION_QUESTION = ("Validez-vous cette proposition ? Répondez « oui » pour l'approuver, "
                        "ou « non » suivi de la correction souhaitée.")
@@ -335,7 +352,8 @@ class EventRun:
                            "tasks": {}, "workflow": {"request": request, "plan_approval": None,
                            "location_search": None, "pending_input": None, "revision": 0,
                            "document_archive": [], "decision_archive": [], "approval_archive": [],
-                           "rejected_venues": [], "venue_replacement_pending": False,
+                           "rejected_venues": [], "rejected_caterers": [], "rejected_providers": [],
+                           "venue_replacement_pending": False,
                            "budget_categories": None}}
         if event_data:
             restored = deepcopy(event_data)
@@ -457,7 +475,8 @@ class EventRun:
                 problems.append(f"tâche « {task} »")
         results, workflow = data["results"], data["workflow"]
         problems += [key for key in ("providers", "documents", "weather") if not isinstance(results.get(key), list)]
-        problems += [key for key in ("document_archive", "decision_archive", "approval_archive", "rejected_venues")
+        problems += [key for key in ("document_archive", "decision_archive", "approval_archive", "rejected_venues",
+                                     *REJECTED_SUPPLIERS.values())
                      if not isinstance(workflow.get(key), list)]
         if type(workflow.get("revision")) is not int:
             problems.append("revision")
@@ -914,6 +933,18 @@ class EventRun:
         """
         return venue["id"] not in self.event_data["workflow"]["rejected_venues"]
 
+    def supplier_available(self, task: str, row: dict[str, Any]) -> bool:
+        """Indique si un traiteur ou un prestataire reste acceptable après un remplacement explicite.
+
+        Args:
+            task: Catégorie concernée (catering ou provider).
+            row: Fiche catalogue de l'entreprise candidate.
+
+        Returns:
+            False si l'entreprise a déjà été écartée par l'utilisateur, True sinon.
+        """
+        return row["id"] not in self.event_data["workflow"][REJECTED_SUPPLIERS[task]]
+
     def search_options(self, task: str, filters: dict[str, Any], context: dict[str, Any],
                        accept: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
         """Recherche les candidats d'une catégorie et mémorise l'éventuel élargissement géographique.
@@ -1058,7 +1089,8 @@ class EventRun:
         original_functions, original_schemas = agent.fonctions, agent.schemas
         approval = {}
         if task in CATALOGS:
-            accept = self.services_available if task == "venue" else None
+            accept = (self.services_available if task == "venue"
+                      else lambda row: self.supplier_available(task, row))
             # Sans filtre explicite, le spécialiste extrait les critères de la demande
             # avec son outil avant de sélectionner ; pas de catalogue arbitraire injecté.
             result = (self.search_options(task, context["filters"], context, accept)
@@ -1115,7 +1147,10 @@ class EventRun:
                 if set(selected) != ({"id", offer_key} if offer_key else {"id"}):
                     raise ValueError(f"Pour {task}, retournez un objet JSON plat avec uniquement "
                                      f"{'id et ' + offer_key if offer_key else 'id'}, sans enveloppe {task} ni explication.")
-                candidates = [row for row in proposed if type(selected["id"]) is type(row["id"]) and row["id"] == selected["id"]]
+                if task in REJECTED_SUPPLIERS and not self.supplier_available(task, selected):
+                    raise ValueError(f"{'Traiteur' if task == 'catering' else 'Prestataire'} écarté par l'utilisateur, "
+                                     "qui a demandé un remplacement : choisissez une autre entreprise parmi les candidats proposés.")
+                candidates =[row for row in proposed if type(selected["id"]) is type(row["id"]) and row["id"] == selected["id"]]
                 if not candidates:
                     raise ValueError("Identifiant absent des candidats compatibles proposés.")
                 if offer_key:
@@ -1346,23 +1381,41 @@ class EventRun:
                 self.reopen_changed_failures(failed)
         return outcome
 
-    def refresh_budget_scope(self) -> None:
-        """Invalide la répartition du budget quand une prestation ajoutée n'y est pas couverte.
+    def refresh_budget_scope(self, removed: list[str] | None = None, *, revision_opened: bool = False) -> bool:
+        """Invalide la répartition du budget quand une prestation est ajoutée ou qu'une prestation financée est retirée.
 
-        Une prestation ajoutée exige une allocation qui la couvre, pas un faux plafond nul.
+        Une prestation ajoutée exige une allocation qui la couvre, pas un faux plafond nul ; une prestation
+        retirée ne doit pas garder d'enveloppe. Python ne recalcule rien : Budgetary révise la répartition.
+
+        Args:
+            removed: Prestations que l'utilisateur vient de retirer (revise_event remove=...).
+            revision_opened: True si l'appelant a déjà ouvert une nouvelle révision (revise_event).
+
+        Returns:
+            True si la répartition a été invalidée, False sinon.
         """
         budget = self.event_data["results"]["budget"]
         if not budget or self.event_data["requirements"].get("budget_total") is None:
-            return
+            return False
+        funded = {category for category, fraction in budget.items() if fraction > 0}
         covered = self.event_data["workflow"]["budget_categories"]
         if covered is None:
             # Anciennes sauvegardes : seules les catégories financées attestent leur prise en compte.
-            covered = [category for category, fraction in budget.items() if fraction > 0]
+            covered = funded
         requested = {category for category in CATALOGS if category in self.event_data["tasks"]}
         if requested - set(covered):
-            self.material_change("Prestation ajoutée à la répartition du budget")
-            self.invalidate("budget", "Nouvelle prestation : Budgetary doit réviser la répartition existante.")
-            self.event_data["workflow"]["budget_categories"] = None
+            change, reason = ("Prestation ajoutée à la répartition du budget",
+                              "Nouvelle prestation : Budgetary doit réviser la répartition existante.")
+        elif (funded & set(removed or ())) - requested:
+            change, reason = ("Prestation financée retirée de la répartition du budget",
+                              "Prestation retirée : Budgetary doit répartir le budget entre les prestations restantes.")
+        else:
+            return False
+        if not revision_opened:
+            self.material_change(change)
+        self.invalidate("budget", reason)
+        self.event_data["workflow"]["budget_categories"] = None
+        return True
 
     def material_change(self, reason: str) -> None:
         """Ouvre une nouvelle révision du plan et archive les accords et documents de l'ancienne.
@@ -1446,14 +1499,18 @@ class EventRun:
         return invalidated
 
     def revise_event(self, requirements: dict[str, Any] | None = None, replace: list[str] | None = None,
-                     remove: list[str] | None = None, unset: list[str] | None = None) -> dict[str, Any]:
+                     remove: list[str] | None = None, unset: list[str] | None = None,
+                     replace_offer: list[str] | None = None) -> dict[str, Any]:
         """Applique une modification explicite du Supervisor, en transaction locale et avec les contrôles.
 
         Args:
             requirements: Exigences à modifier ; une valeur None retire l'exigence.
-            replace: Tâches dont une nouvelle proposition est demandée.
+            replace: Tâches dont une nouvelle proposition est demandée ; la salle, le traiteur ou
+                le prestataire remplacé est exclu des propositions suivantes.
             remove: Prestations à supprimer (venue, catering, provider, documents).
             unset: Exigences à retirer.
+            replace_offer: Catégories (catering, provider) dont seule l'offre change : autre formule
+                ou autre kit, sans exclure l'entreprise.
 
         Returns:
             {"status": "unchanged"} ou {"status": "updated"} avec la révision, les tâches invalidées et les tâches.
@@ -1463,15 +1520,16 @@ class EventRun:
             TaskImpossible: Si la date ou le planning imposé est passé (état restauré).
         """
         requirements = business_requirements({} if requirements is None else requirements)
-        replace, remove, unset = ([] if value is None else value for value in (replace, remove, unset))
+        replace, remove, unset, replace_offer = ([] if value is None else value for value in (replace, remove, unset, replace_offer))
         if isinstance(unset, list):
             unset = [key.replace("_filters", "_constraints") if isinstance(key, str) else key for key in unset]
         if not isinstance(requirements, dict) or set(requirements) - set(REQUIREMENT_PROPERTIES):
             raise ValueError("Champs d'exigences inconnus.")
-        for values, allowed in ((replace, TASKS), (remove, ("venue", "catering", "provider", "documents")), (unset, REQUIREMENT_PROPERTIES)):
+        for values, allowed in ((replace, TASKS), (remove, ("venue", "catering", "provider", "documents")),
+                                (unset, REQUIREMENT_PROPERTIES), (replace_offer, tuple(REJECTED_SUPPLIERS))):
             if not isinstance(values, list) or any(value not in allowed for value in values):
                 raise ValueError("Modification de tâche ou contrainte inconnue.")
-        if set(replace) & set(remove):
+        if set(replace) & set(remove) or set(replace_offer) & (set(replace) | set(remove)):
             raise ValueError("Une tâche ne peut être remplacée et supprimée simultanément.")
         before = deepcopy(self.event_data)
         attempts = deepcopy(self.attempts)
@@ -1515,6 +1573,16 @@ class EventRun:
                     filters["ids"] = remaining
                 else:
                     filters.pop("ids")
+        for category in REJECTED_SUPPLIERS:
+            # Comme pour la salle : l'entreprise remplacée ne reste pas seule autorisée.
+            previous = supplier_selection(before["results"], category)
+            filters = candidate.get(category + "_constraints", {})
+            if category in replace and previous and "ids" in filters:
+                remaining = [value for value in filters["ids"] if value != previous["id"]]
+                if remaining:
+                    filters["ids"] = remaining
+                else:
+                    filters.pop("ids")
         for task in remove:
             candidate.pop("document_kind" if task == "documents" else task + "_constraints", None)
         try:
@@ -1531,9 +1599,9 @@ class EventRun:
                 self.scope_declared = scope
             if candidate == before["requirements"]:
                 # Remplacer un résultat absent ne constitue pas un nouveau critère de recherche.
-                replace = [task for task in replace if before["tasks"].get(task, {}).get("status")
-                           != "no_match"]
-                if not replace and not remove:
+                replace, replace_offer = ([task for task in values if before["tasks"].get(task, {}).get("status") != "no_match"]
+                                          for values in (replace, replace_offer))
+                if not replace and not remove and not replace_offer:
                     return {"status": "unchanged"}
             self.material_change("Modification demandée par l'utilisateur")
             self.turn_actions = True
@@ -1544,7 +1612,8 @@ class EventRun:
             for category in CATALOGS:
                 shared_change = changed & {"budget_total", "date", "weekday", "planning", "music_end", "music_required"}
                 selection_change = category != "provider" and changed & {"city", "province", "location_scope", "guests", "event_type", "rental_period"}
-                if category + "_constraints" in changed or category in replace + remove or shared_change or selection_change:
+                if (category + "_constraints" in changed or category in replace + remove + replace_offer
+                        or shared_change or selection_change):
                     self.search_filters.pop(category, None)
             if geographic_change:
                 self.event_data["workflow"]["location_search"] = None
@@ -1566,8 +1635,15 @@ class EventRun:
                     self.event_data["workflow"]["venue_replacement_pending"] = task in replace
                     if before["results"]["venue"] and task in replace:
                         self.event_data["workflow"]["rejected_venues"].append(before["results"]["venue"]["id"])
+                previous = supplier_selection(before["results"], task) if task in REJECTED_SUPPLIERS else None
+                if previous and task in replace:
+                    # Remplacement de l'entreprise : elle n'est plus proposée ni acceptée par la validation.
+                    self.event_data["workflow"][REJECTED_SUPPLIERS[task]].append(previous["id"])
                 self.invalidate(task, "Nouvelle proposition demandée." if task in replace else "Prestation supprimée.", remove=task in remove)
-            invalidated = self.recheck_choices()
+            for task in replace_offer:
+                self.invalidate(task, "Autre offre demandée chez la même entreprise.")
+            invalidated = ["budget"] if self.interactive and self.refresh_budget_scope(remove, revision_opened=True) else []
+            invalidated += self.recheck_choices()
             invalidated.extend(self.reopen_changed_failures(failed))
             return {"status": "updated", "revision": self.event_data["workflow"]["revision"], "invalidated": invalidated,
                     "tasks": deepcopy(self.event_data["tasks"])}
